@@ -1,0 +1,13 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "TrustOnlyTheStartPageInstanceRole",
+      "Effect": "Allow",
+      "Principal": {
+        "AWS": "arn:aws:iam::<account-id>:role/<start-page-instance-role>"
+      },
+      "Action": "sts:AssumeRole"
+    }
+  ]
+}
