@@ -38,6 +38,18 @@ class Handler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:  # noqa: A002
         """The event log replaces the default access log."""
 
+    def send_error(self, code: int, message: str | None = None,
+                   explain: str | None = None) -> None:
+        """Protocol errors (bad request line, oversized headers) get a plain no-store reply."""
+        self.close_connection = True
+        # Never answer in HTTP/0.9 form (no status line, no headers).
+        self.request_version = "HTTP/1.0"
+        try:
+            self._respond(Response(code, b"Request refused.\n", "text/plain; charset=utf-8",
+                                   [("Cache-Control", "no-store"), ("Connection", "close")]))
+        except OSError:
+            pass
+
     def _respond(self, response: Response) -> None:
         self.send_response(response.status)
         self.send_header("Content-Type", response.content_type)

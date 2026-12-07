@@ -147,3 +147,20 @@ def test_password_mode_refuses_to_start_when_ssm_is_unreadable(tmp_path, capsys,
     error = capsys.readouterr().err
     assert code == 1
     assert "cannot read SSM parameter /dcv-start-page/password" in error
+
+
+def test_malformed_request_gets_a_no_store_reply(tmp_path):
+    import socket
+
+    harness = build_harness(tmp_path)
+    server = serve(harness.app)
+    try:
+        with socket.create_connection(("127.0.0.1", server.server_address[1]), timeout=5) as raw:
+            raw.sendall(b"NONSENSE\r\n\r\n")
+            reply = raw.recv(4096).decode("latin-1")
+        assert reply.startswith("HTTP/1.")
+        assert " 400 " in reply.splitlines()[0]
+        assert "Cache-Control: no-store" in reply
+    finally:
+        server.shutdown()
+        server.server_close()
