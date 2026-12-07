@@ -27,5 +27,10 @@ All notable changes to this project are listed here. The format follows
   UPSERT-only Route 53 role.
 - JSON-lines event log, including a durable last-start record read back from the log tail.
 - `-h`, `-help` and `--help`, `--version` and `--check-config`.
-- Ansible role with a hardened systemd unit and post-install verification.
+- Ansible role with a hardened systemd unit and post-install verification. The host never
+  reaches a package index: the control node builds a wheelhouse (this package and its
+  runtime dependencies, wheels only, for `manylinux2014` `x86_64` and `aarch64`), and the
+  host installs from it into a root-owned virtual environment, made with the distro Python,
+  with `pip install --no-index`. A test checks that every pip invocation on the host is
+  offline and that the wheelhouse is built only on the control node.
 - Least-privilege IAM policy examples.

@@ -1,0 +1,144 @@
+---
+# The host never reaches a package index. The control node builds a wheelhouse (this
+# package's wheel plus every runtime dependency, wheels only) and the host installs from
+# that directory with `pip install --no-index`. A missing wheel fails the install.
+
+- name: Check the host architecture against the wheelhouse
+  ansible.builtin.assert:
+    that:
+      - dcv_start_page_wheel_arch in dcv_start_page_wheel_archs
+    fail_msg: >-
+      This host is {{ dcv_start_page_wheel_arch }}; the wheelhouse holds
+      {{ dcv_start_page_wheel_archs | join(', ') }}. Add it to dcv_start_page_wheel_archs.
+
+- name: Create the wheelhouse directories on the control node
+  delegate_to: localhost
+  become: false
+  run_once: true
+  ansible.builtin.file:
+    path: "{{ dcv_start_page_wheelhouse_dir }}/{{ item }}"
+    state: directory
+    mode: "0755"
+  loop: "{{ dcv_start_page_wheel_archs }}"
+  when: dcv_start_page_wheelhouse_build | bool
+
+- name: Build this package's wheel on the control node
+  delegate_to: localhost
+  become: false
+  run_once: true
+  ansible.builtin.command:
+    argv:
+      - uv
+      - build
+      - --wheel
+      - --out-dir
+      - "{{ dcv_start_page_wheelhouse_dir }}/{{ item }}"
+      - "{{ dcv_start_page_source_dir }}"
+  environment:
+    SOURCE_DATE_EPOCH: "315532800"  # fixed zip timestamps: same source, same wheel
+  loop: "{{ dcv_start_page_wheel_archs }}"
+  changed_when: false
+  when: dcv_start_page_wheelhouse_build | bool
+
+- name: Download the runtime dependencies as wheels on the control node
+  delegate_to: localhost
+  become: false
+  run_once: true
+  ansible.builtin.command:
+    argv: >-
+      {{ dcv_start_page_wheelhouse_pip + [
+           'download',
+           '--disable-pip-version-check',
+           '--only-binary=:all:',
+           '--platform', dcv_start_page_wheel_platform ~ '_' ~ item,
+           '--python-version', dcv_start_page_wheel_python_version,
+           '--implementation', dcv_start_page_wheel_implementation,
+           '--abi', dcv_start_page_wheel_abi,
+           '--dest', dcv_start_page_wheelhouse_dir ~ '/' ~ item,
+           dcv_start_page_wheelhouse_dir ~ '/' ~ item ~ '/dcv_start_page-'
+             ~ dcv_start_page_version ~ '-py3-none-any.whl',
+         ] }}
+  loop: "{{ dcv_start_page_wheel_archs }}"
+  register: dcv_start_page_wheel_download
+  changed_when: "'Saved ' in dcv_start_page_wheel_download.stdout"
+  when: dcv_start_page_wheelhouse_build | bool
+
+- name: Check that the wheelhouse holds this package's wheel for the host architecture
+  delegate_to: localhost
+  become: false
+  ansible.builtin.stat:
+    path: >-
+      {{ dcv_start_page_wheelhouse_dir }}/{{ dcv_start_page_wheel_arch }}/dcv_start_page-{{
+      dcv_start_page_version }}-py3-none-any.whl
+  register: dcv_start_page_wheel_stat
+
+- name: Fail when the wheelhouse has no wheel for this host
+  ansible.builtin.assert:
+    that:
+      - dcv_start_page_wheel_stat.stat.exists
+    fail_msg: >-
+      {{ dcv_start_page_wheelhouse_dir }}/{{ dcv_start_page_wheel_arch }}/dcv_start_page-{{
+      dcv_start_page_version }}-py3-none-any.whl is missing on the control node. Build the wheelhouse (dcv_start_page_wheelhouse_build: true, or the
+      commands in the README) or point dcv_start_page_wheelhouse_dir at one.
+
+- name: Check the distro Python (version and venv module; nothing is downloaded)
+  ansible.builtin.command:
+    argv:
+      - "{{ dcv_start_page_python }}"
+      - -c
+      - "import ensurepip, sys, venv; print('%d.%d' % sys.version_info[:2])"
+  register: dcv_start_page_python_check
+  changed_when: false
+  failed_when: false
+
+- name: Fail when the distro Python is too old or has no venv module
+  ansible.builtin.assert:
+    that:
+      - dcv_start_page_python_check.rc == 0
+      - dcv_start_page_python_check.stdout is version(dcv_start_page_wheel_python_version, '>=')
+    fail_msg: >-
+      {{ dcv_start_page_python }} must be Python {{ dcv_start_page_wheel_python_version }} or
+      later with the venv module (Debian/Ubuntu: python3-venv; EL 9: python3.11 and set
+      dcv_start_page_python to /usr/bin/python3.11). Found:
+      {{ dcv_start_page_python_check.stdout | default('') }}
+      {{ dcv_start_page_python_check.stderr | default('') }}
+
+- name: Copy the wheelhouse to the host
+  ansible.builtin.copy:
+    src: "{{ dcv_start_page_wheelhouse_dir }}/{{ dcv_start_page_wheel_arch }}/"
+    dest: "{{ dcv_start_page_install_dir }}/wheelhouse/"
+    owner: root
+    group: root
+    mode: u=rwX,go=rX
+  register: dcv_start_page_wheelhouse_copy
+
+- name: Create the root-owned virtual environment with the distro Python
+  ansible.builtin.command:
+    argv: ["{{ dcv_start_page_python }}", -m, venv, "{{ dcv_start_page_install_dir }}/venv"]
+    creates: "{{ dcv_start_page_install_dir }}/venv/bin/python"
+
+- name: Read the installed version
+  ansible.builtin.command:
+    argv: ["{{ dcv_start_page_install_dir }}/venv/bin/dcv-start-page", --version]
+  register: dcv_start_page_installed
+  changed_when: false
+  failed_when: false
+
+- name: Install the service from the wheelhouse only (no package index)
+  ansible.builtin.command:
+    argv:
+      - "{{ dcv_start_page_install_dir }}/venv/bin/python"
+      - -m
+      - pip
+      - install
+      - --no-index
+      - --find-links
+      - "{{ dcv_start_page_install_dir }}/wheelhouse"
+      - --disable-pip-version-check
+      - --force-reinstall
+      - "dcv-start-page=={{ dcv_start_page_version }}"
+  when: >-
+    dcv_start_page_wheelhouse_copy is changed
+    or dcv_start_page_installed.stdout | default('') | trim
+       != 'dcv-start-page ' ~ dcv_start_page_version
+  notify: Restart dcv-start-page

@@ -86,10 +86,41 @@ the viewer-to-browser hand-off.
 
 ## Installation
 
+Python 3.11 or later; the only dependency is boto3. On a machine with access to a package
+index:
+
 ```sh
-pip install .          # Python 3.11 or later; the only dependency is boto3
+pip install .
 dcv-start-page --help
 ```
+
+### Offline: the host never reaches a package index
+
+The [Ansible role](#ansible-role) installs this way, for hosts in a network with no route to
+PyPI or any other index. A machine that has access builds a wheelhouse: this package's
+wheel plus every runtime dependency (boto3 and its tree), wheels only, for the host's
+platform and Python. The host installs from that directory and nothing else:
+
+```sh
+pip install --no-index --find-links <wheelhouse> dcv-start-page==1.0.0
+```
+
+A missing wheel fails the install; pip does not fall back to an index.
+
+To build the wheelhouse by hand (for example on a connected machine, to carry it to a
+control node that has no access either), run from this repository, once per architecture
+(`x86_64` or `aarch64`):
+
+```sh
+arch=x86_64
+SOURCE_DATE_EPOCH=315532800 uv build --wheel --out-dir dist/wheelhouse/$arch .
+uvx pip download --only-binary=:all: \
+  --platform manylinux2014_$arch --python-version 3.11 --implementation cp --abi cp311 \
+  --dest dist/wheelhouse/$arch dist/wheelhouse/$arch/dcv_start_page-1.0.0-py3-none-any.whl
+```
+
+`SOURCE_DATE_EPOCH` fixes the timestamps in the wheel, so an unchanged source gives a
+byte-identical wheel and a rerun of the role changes nothing on the host.
 
 ## Configuration reference
 
@@ -253,16 +284,49 @@ The role is in [`ansible/roles/dcv_start_page`](ansible/roles/dcv_start_page); s
 It:
 
 1. fails on the control node if the certificate or key file is missing;
-2. creates a system user with no login shell and no home directory, a root-owned code
+2. installs without the host ever reaching a package index (see
+   [Offline](#offline-the-host-never-reaches-a-package-index)): the control node builds the
+   wheelhouse once per run (`delegate_to: localhost`, `run_once`), the role copies the
+   directory for the host's architecture to the host, creates the virtual environment with
+   the distro Python and runs `pip install --no-index --find-links` against it. No other
+   pip or uv command runs on the host;
+3. creates a system user with no login shell and no home directory, a root-owned code
    directory and virtual environment, a TLS directory readable only by the service user
    (0750 directory, 0640 files), a 0640 event log owned by the service user, an optional
    AWS config file with the DNS publisher profile, an environment file and a hardened
    systemd unit (`NoNewPrivileges`, `ProtectSystem=strict`, only `CAP_NET_BIND_SERVICE`);
-3. enables and starts the unit and restarts it when any input changes;
-4. after the handlers run, checks that the page answers 200 over HTTPS at the address it is
+4. enables and starts the unit and restarts it when any input changes;
+5. after the handlers run, checks that the page answers 200 over HTTPS at the address it is
    meant to listen on (without name validation, because the request goes to an address)
    and that the state endpoint returns JSON, then prints the state and readiness. A unit
    that is "active" is not proof that the service listens where it should.
+
+The role downloads and installs no OS packages. The host needs, beforehand:
+
+| Distribution | Packages | `dcv_start_page_python` |
+|---|---|---|
+| Debian 12 | `python3`, `python3-venv` | `/usr/bin/python3` (3.11, the default) |
+| Ubuntu 24.04 | `python3`, `python3-venv` | `/usr/bin/python3` (3.12) |
+| Ubuntu 22.04 | `python3.11`, `python3.11-venv` | `/usr/bin/python3.11` (the default `python3` is 3.10) |
+| EL 9 | `python3.11` | `/usr/bin/python3.11` (the default `python3` is 3.9) |
+
+The role checks that this interpreter is at least `dcv_start_page_wheel_python_version` and
+has the `venv` and `ensurepip` modules before it creates anything.
+
+Wheelhouse variables:
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `dcv_start_page_wheelhouse_build` | `true` | Build the wheelhouse on the control node (needs uv and index access there). `false`: use an existing one |
+| `dcv_start_page_wheelhouse_dir` | `<repository>/dist/wheelhouse` | Wheelhouse on the control node, one subdirectory per architecture |
+| `dcv_start_page_wheelhouse_pip` | `[uvx, pip]` | Command that runs pip on the control node |
+| `dcv_start_page_wheel_archs` | `[x86_64, aarch64]` | Architectures built |
+| `dcv_start_page_wheel_arch` | the host's `ansible_facts['architecture']` | Subdirectory a host installs from |
+| `dcv_start_page_wheel_platform` | `manylinux2014` | Platform tag prefix, joined with the architecture |
+| `dcv_start_page_wheel_python_version` | `3.11` | Target Python for `pip download`, and the minimum on the host |
+| `dcv_start_page_wheel_implementation` | `cp` | Target implementation |
+| `dcv_start_page_wheel_abi` | `cp311` (from the Python version) | Target ABI |
+| `dcv_start_page_version` | `1.0.0` | Version installed; equal to `pyproject.toml` |
 
 Role variables mirror the configuration reference with a `dcv_start_page_` prefix; see
 [`defaults/main.yml`](ansible/roles/dcv_start_page/defaults/main.yml). None of the

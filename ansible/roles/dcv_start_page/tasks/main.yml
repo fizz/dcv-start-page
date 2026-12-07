@@ -97,29 +97,8 @@
     modification_time: preserve
     access_time: preserve
 
-- name: Copy the source tree
-  ansible.builtin.copy:
-    src: "{{ dcv_start_page_source_dir }}/{{ item }}"
-    dest: "{{ dcv_start_page_install_dir }}/source/"
-    owner: root
-    group: root
-    mode: u=rwX,go=rX
-  loop:
-    - pyproject.toml
-    - README.md
-    - LICENSE
-    - src
-  register: dcv_start_page_source
-  notify: Restart dcv-start-page
-
-- name: Install the service into a root-owned virtual environment
-  ansible.builtin.pip:
-    name: "{{ dcv_start_page_install_dir }}/source"
-    virtualenv: "{{ dcv_start_page_install_dir }}/venv"
-    virtualenv_command: "{{ dcv_start_page_python }} -m venv"
-    extra_args: "{{ dcv_start_page_pip_extra_args }}"
-    state: "{{ 'forcereinstall' if dcv_start_page_source is changed else 'present' }}"
-  notify: Restart dcv-start-page
+- name: Install the service from the wheelhouse
+  ansible.builtin.import_tasks: install.yml
 
 - name: Install the TLS certificate chain
   ansible.builtin.copy:

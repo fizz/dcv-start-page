@@ -59,10 +59,34 @@ dcv_start_page_user: dcv-start-page
 dcv_start_page_install_dir: /opt/dcv-start-page
 dcv_start_page_config_dir: /etc/dcv-start-page
 dcv_start_page_log_dir: /var/log/dcv-start-page
+# Distro Python 3.11 or later on the host, with its venv module (see the README for the
+# OS packages). The role creates the virtual environment with it and downloads nothing.
 dcv_start_page_python: /usr/bin/python3
+# Version installed from the wheelhouse. Keep equal to the version in pyproject.toml.
+dcv_start_page_version: "1.0.0"
+
+# Wheelhouse: this package's wheel plus every runtime dependency, one subdirectory per
+# CPU architecture (<wheelhouse_dir>/<arch>/). The host installs only from it, with
+# `pip install --no-index`; it never reaches a package index.
+# Directory on the control node.
+dcv_start_page_wheelhouse_dir: "{{ dcv_start_page_source_dir }}/dist/wheelhouse"
+# true: the control node builds the wheelhouse (it needs uv and access to a package index).
+# false: use the wheelhouse already in dcv_start_page_wheelhouse_dir (built elsewhere and
+# carried in; the README has the commands).
+dcv_start_page_wheelhouse_build: true
 # Directory on the control node that holds pyproject.toml and src/ (this repository).
+# Used only to build the wheelhouse.
 dcv_start_page_source_dir: "{{ role_path }}/../../.."
-dcv_start_page_pip_extra_args: ""
+# Command that runs pip on the control node, as a list.
+dcv_start_page_wheelhouse_pip: [uvx, pip]
+# Architectures built into the wheelhouse, and the one each host installs from.
+dcv_start_page_wheel_archs: [x86_64, aarch64]
+dcv_start_page_wheel_arch: "{{ ansible_facts['architecture'] }}"
+# Target interpreter for `pip download` (wheels only, never source distributions).
+dcv_start_page_wheel_platform: manylinux2014
+dcv_start_page_wheel_python_version: "3.11"
+dcv_start_page_wheel_implementation: cp
+dcv_start_page_wheel_abi: "cp{{ dcv_start_page_wheel_python_version | replace('.', '') }}"
 
 # Post-install verification.
 dcv_start_page_verify: true
