@@ -1,0 +1,15 @@
+---
+galaxy_info:
+  role_name: dcv_start_page
+  author: fizz
+  description: Self-service start page for an idle-stopped Amazon DCV desktop on EC2
+  license: MIT
+  min_ansible_version: "2.15"
+  platforms:
+    - name: Ubuntu
+      versions: [jammy, noble]
+    - name: Debian
+      versions: [bookworm]
+    - name: EL
+      versions: ["9"]
+dependencies: []

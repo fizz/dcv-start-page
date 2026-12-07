@@ -1,0 +1,28 @@
+---
+# Example only: every value below is a placeholder.
+- name: Install the DCV start page
+  hosts: start_page
+  become: true
+  roles:
+    - role: dcv_start_page
+      vars:
+        dcv_start_page_mode: tailnet
+        dcv_start_page_region: us-east-1
+        dcv_start_page_tag_key: <tag-key>
+        dcv_start_page_tag_value: <tag-value>
+        dcv_start_page_dcv_host: desktop.example.com
+        dcv_start_page_tls_cert_src: files/start.example.com/fullchain.pem
+        dcv_start_page_tls_key_src: files/start.example.com/privkey.pem
+        dcv_start_page_idle_text: 30 minutes
+
+# Password mode instead:
+#       dcv_start_page_mode: password
+#       dcv_start_page_bind: 0.0.0.0
+#       dcv_start_page_public_origin: https://start.example.com
+#       dcv_start_page_password_param: /dcv-start-page/password
+#       dcv_start_page_signing_key_param: /dcv-start-page/signing-key
+#
+# DNS publishing of the desktop's mesh address (off by default):
+#       dcv_start_page_dns_zone_id: <zone-id>
+#       dcv_start_page_dns_role_arn: arn:aws:iam::<account-id>:role/dcv-start-page-dns-publisher
+#       dcv_start_page_dns_node_name: desktop

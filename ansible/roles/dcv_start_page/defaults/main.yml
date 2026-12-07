@@ -1,0 +1,70 @@
+---
+# Every value that names a site is empty here. Set them in your inventory or playbook.
+
+# Identity mode: tailnet or password.
+dcv_start_page_mode: tailnet
+
+# Target instance: a tag (preferred) or a fixed instance id (fallback).
+dcv_start_page_region: ""
+dcv_start_page_tag_key: ""
+dcv_start_page_tag_value: ""
+dcv_start_page_instance_id: ""
+dcv_start_page_resolve_cache_seconds: 60
+
+# DCV endpoint that users connect to.
+dcv_start_page_dcv_host: ""
+dcv_start_page_dcv_port: 443
+dcv_start_page_dcv_session: console
+dcv_start_page_dcv_web_path: /
+dcv_start_page_dcv_check: true
+dcv_start_page_dcv_check_timeout: 3
+
+# Listener. Empty bind: the host's own mesh IPv4 (tailnet) or 0.0.0.0 (password).
+dcv_start_page_bind: ""
+dcv_start_page_port: 443
+
+# TLS files on the control node. Both are required unless plain HTTP is allowed (tailnet only).
+dcv_start_page_tls_cert_src: ""
+dcv_start_page_tls_key_src: ""
+dcv_start_page_allow_plain_http: false
+
+# Tailnet mode.
+dcv_start_page_tailscale_bin: /usr/bin/tailscale
+
+# Password mode. The password itself lives only in SSM Parameter Store.
+dcv_start_page_password_param: ""
+dcv_start_page_signing_key_param: ""
+dcv_start_page_secret_refresh_seconds: 300
+dcv_start_page_session_hours: 12
+dcv_start_page_rate_limit_failures: 5
+dcv_start_page_rate_limit_window: 900
+dcv_start_page_rate_limit_global: 50
+dcv_start_page_public_origin: ""
+dcv_start_page_trusted_proxy: ""
+
+# DNS publishing (off while dcv_start_page_dns_zone_id is empty).
+dcv_start_page_dns_zone_id: ""
+dcv_start_page_dns_role_arn: ""
+dcv_start_page_dns_profile: dcv-start-page-dns
+dcv_start_page_dns_node_name: ""
+dcv_start_page_dns_ttl: 30
+dcv_start_page_dns_settle_seconds: 300
+
+# Display text.
+dcv_start_page_title: Remote desktop
+dcv_start_page_idle_text: a period
+
+# Installation.
+dcv_start_page_user: dcv-start-page
+dcv_start_page_install_dir: /opt/dcv-start-page
+dcv_start_page_config_dir: /etc/dcv-start-page
+dcv_start_page_log_dir: /var/log/dcv-start-page
+dcv_start_page_python: /usr/bin/python3
+# Directory on the control node that holds pyproject.toml and src/ (this repository).
+dcv_start_page_source_dir: "{{ role_path }}/../../.."
+dcv_start_page_pip_extra_args: ""
+
+# Post-install verification.
+dcv_start_page_verify: true
+dcv_start_page_verify_retries: 10
+dcv_start_page_verify_delay: 3

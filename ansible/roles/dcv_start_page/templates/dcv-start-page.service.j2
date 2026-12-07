@@ -1,0 +1,37 @@
+# Managed by Ansible (dcv_start_page role).
+[Unit]
+Description=Self-service start page for an idle-stopped DCV desktop
+Wants=network-online.target
+After=network-online.target{% if dcv_start_page_mode == 'tailnet' %} tailscaled.service{% endif %}
+
+
+[Service]
+Type=simple
+User={{ dcv_start_page_user }}
+Group={{ dcv_start_page_user }}
+EnvironmentFile={{ dcv_start_page_config_dir }}/env
+ExecStartPre={{ dcv_start_page_install_dir }}/venv/bin/dcv-start-page --check-config
+ExecStart={{ dcv_start_page_install_dir }}/venv/bin/dcv-start-page
+Restart=on-failure
+RestartSec=5
+UMask=0027
+
+# Port 443 without root.
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths={{ dcv_start_page_log_dir }}
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+
+[Install]
+WantedBy=multi-user.target

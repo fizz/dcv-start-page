@@ -1,0 +1,185 @@
+---
+- name: Check the required variables
+  ansible.builtin.assert:
+    that:
+      - dcv_start_page_mode in ['tailnet', 'password']
+      - dcv_start_page_region | length > 0
+      - dcv_start_page_dcv_host | length > 0
+      - (dcv_start_page_tag_key | length > 0 and dcv_start_page_tag_value | length > 0)
+        or dcv_start_page_instance_id | length > 0
+      - dcv_start_page_mode != 'password' or dcv_start_page_password_param | length > 0
+      - dcv_start_page_mode != 'password' or dcv_start_page_public_origin | length > 0
+      - dcv_start_page_dns_zone_id | length == 0
+        or (dcv_start_page_dns_role_arn | length > 0 and dcv_start_page_dns_node_name | length > 0)
+    fail_msg: >-
+      Set dcv_start_page_region, dcv_start_page_dcv_host and a target (tag key and value,
+      or instance id). Password mode also needs dcv_start_page_password_param and
+      dcv_start_page_public_origin. DNS publishing needs dcv_start_page_dns_role_arn and
+      dcv_start_page_dns_node_name.
+
+- name: Decide whether TLS is used
+  ansible.builtin.set_fact:
+    dcv_start_page_tls: >-
+      {{ dcv_start_page_mode == 'password' or not (dcv_start_page_allow_plain_http | bool) }}
+
+- name: Check that the TLS files exist on the control node
+  delegate_to: localhost
+  become: false
+  run_once: true
+  ansible.builtin.stat:
+    path: "{{ item }}"
+  loop:
+    - "{{ dcv_start_page_tls_cert_src }}"
+    - "{{ dcv_start_page_tls_key_src }}"
+  register: dcv_start_page_tls_stat
+  when: dcv_start_page_tls | bool
+
+- name: Fail early when a TLS file is missing
+  ansible.builtin.fail:
+    msg: >-
+      Missing file on the control node: {{ item.item | default('(empty path)', true) }}.
+      Set dcv_start_page_tls_cert_src and dcv_start_page_tls_key_src to existing files.
+  loop: "{{ dcv_start_page_tls_stat.results | default([]) }}"
+  loop_control:
+    label: "{{ item.item }}"
+  when:
+    - dcv_start_page_tls | bool
+    - item.item | length == 0 or not item.stat.exists
+
+- name: Create the service group
+  ansible.builtin.group:
+    name: "{{ dcv_start_page_user }}"
+    system: true
+
+- name: Create the service user (no login shell, no home directory)
+  ansible.builtin.user:
+    name: "{{ dcv_start_page_user }}"
+    group: "{{ dcv_start_page_user }}"
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: false
+    home: /nonexistent
+
+- name: Create the code directory (root-owned)
+  ansible.builtin.file:
+    path: "{{ dcv_start_page_install_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Create the configuration and TLS directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: root
+    group: "{{ dcv_start_page_user }}"
+    mode: "0750"
+  loop:
+    - "{{ dcv_start_page_config_dir }}"
+    - "{{ dcv_start_page_config_dir }}/tls"
+
+- name: Create the log directory
+  ansible.builtin.file:
+    path: "{{ dcv_start_page_log_dir }}"
+    state: directory
+    owner: "{{ dcv_start_page_user }}"
+    group: "{{ dcv_start_page_user }}"
+    mode: "0750"
+
+- name: Create the event log file
+  ansible.builtin.file:
+    path: "{{ dcv_start_page_log_dir }}/events.jsonl"
+    state: touch
+    owner: "{{ dcv_start_page_user }}"
+    group: "{{ dcv_start_page_user }}"
+    mode: "0640"
+    modification_time: preserve
+    access_time: preserve
+
+- name: Copy the source tree
+  ansible.builtin.copy:
+    src: "{{ dcv_start_page_source_dir }}/{{ item }}"
+    dest: "{{ dcv_start_page_install_dir }}/source/"
+    owner: root
+    group: root
+    mode: u=rwX,go=rX
+  loop:
+    - pyproject.toml
+    - README.md
+    - LICENSE
+    - src
+  register: dcv_start_page_source
+  notify: Restart dcv-start-page
+
+- name: Install the service into a root-owned virtual environment
+  ansible.builtin.pip:
+    name: "{{ dcv_start_page_install_dir }}/source"
+    virtualenv: "{{ dcv_start_page_install_dir }}/venv"
+    virtualenv_command: "{{ dcv_start_page_python }} -m venv"
+    extra_args: "{{ dcv_start_page_pip_extra_args }}"
+    state: "{{ 'forcereinstall' if dcv_start_page_source is changed else 'present' }}"
+  notify: Restart dcv-start-page
+
+- name: Install the TLS certificate chain
+  ansible.builtin.copy:
+    src: "{{ dcv_start_page_tls_cert_src }}"
+    dest: "{{ dcv_start_page_config_dir }}/tls/fullchain.pem"
+    owner: root
+    group: "{{ dcv_start_page_user }}"
+    mode: "0640"
+  when: dcv_start_page_tls | bool
+  notify: Restart dcv-start-page
+
+- name: Install the TLS private key
+  ansible.builtin.copy:
+    src: "{{ dcv_start_page_tls_key_src }}"
+    dest: "{{ dcv_start_page_config_dir }}/tls/privkey.pem"
+    owner: root
+    group: "{{ dcv_start_page_user }}"
+    mode: "0640"
+  no_log: true
+  when: dcv_start_page_tls | bool
+  notify: Restart dcv-start-page
+
+- name: Install the AWS config file with the DNS publisher profile
+  ansible.builtin.template:
+    src: aws-config.j2
+    dest: "{{ dcv_start_page_config_dir }}/aws-config"
+    owner: root
+    group: "{{ dcv_start_page_user }}"
+    mode: "0640"
+  when: dcv_start_page_dns_zone_id | length > 0
+  notify: Restart dcv-start-page
+
+- name: Install the environment file
+  ansible.builtin.template:
+    src: env.j2
+    dest: "{{ dcv_start_page_config_dir }}/env"
+    owner: root
+    group: "{{ dcv_start_page_user }}"
+    mode: "0640"
+  notify: Restart dcv-start-page
+
+- name: Install the systemd unit
+  ansible.builtin.template:
+    src: dcv-start-page.service.j2
+    dest: /etc/systemd/system/dcv-start-page.service
+    owner: root
+    group: root
+    mode: "0644"
+  notify: Restart dcv-start-page
+
+- name: Enable and start the service
+  ansible.builtin.systemd_service:
+    name: dcv-start-page
+    enabled: true
+    state: started
+    daemon_reload: true
+
+- name: Run the handlers now, so that verification sees the new configuration
+  ansible.builtin.meta: flush_handlers
+
+- name: Verify
+  ansible.builtin.include_tasks: verify.yml
+  when: dcv_start_page_verify | bool

@@ -1,0 +1,6 @@
+# Managed by Ansible (dcv_start_page role).
+# The DNS publisher profile: the instance role assumes the dedicated publisher role.
+[profile {{ dcv_start_page_dns_profile }}]
+role_arn = {{ dcv_start_page_dns_role_arn }}
+credential_source = Ec2InstanceMetadata
+region = {{ dcv_start_page_region }}

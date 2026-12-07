@@ -1,0 +1,55 @@
+---
+# A unit that is "active" does not prove that the service listens where it should.
+# These checks ask the page itself, at the address it is meant to listen on.
+
+- name: Read this host's mesh address (tailnet mode with no explicit bind)
+  ansible.builtin.command:
+    argv: ["{{ dcv_start_page_tailscale_bin }}", "ip", "-4"]
+  register: dcv_start_page_mesh_ip
+  changed_when: false
+  when:
+    - dcv_start_page_mode == 'tailnet'
+    - dcv_start_page_bind | length == 0
+
+- name: Decide the address to check
+  ansible.builtin.set_fact:
+    dcv_start_page_check_url: >-
+      {{ 'https' if dcv_start_page_tls | bool else 'http' }}://{{
+         (dcv_start_page_mesh_ip.stdout_lines | first)
+           if (dcv_start_page_mode == 'tailnet' and dcv_start_page_bind | length == 0)
+         else ('127.0.0.1' if dcv_start_page_bind in ['', '0.0.0.0', '::'] else
+               ('[' ~ dcv_start_page_bind ~ ']' if ':' in dcv_start_page_bind
+                else dcv_start_page_bind))
+      }}:{{ dcv_start_page_port }}
+
+- name: Check that the page answers 200
+  ansible.builtin.uri:
+    url: "{{ dcv_start_page_check_url }}/"
+    validate_certs: false  # the request goes to an address, not to the certificate's name
+    follow_redirects: safe  # password mode: / redirects to /login
+    status_code: 200
+  register: dcv_start_page_page
+  retries: "{{ dcv_start_page_verify_retries }}"
+  delay: "{{ dcv_start_page_verify_delay }}"
+  until: dcv_start_page_page.status == 200
+
+- name: Check that the state endpoint returns JSON
+  ansible.builtin.uri:
+    url: "{{ dcv_start_page_check_url }}/api/status"
+    validate_certs: false
+    return_content: true
+    # Password mode: the endpoint needs a session and answers 401 with JSON.
+    status_code: "{{ [200] if dcv_start_page_mode == 'tailnet' else [401] }}"
+  register: dcv_start_page_state
+  retries: "{{ dcv_start_page_verify_retries }}"
+  delay: "{{ dcv_start_page_verify_delay }}"
+  until: dcv_start_page_state.json is defined
+
+- name: Report the state
+  ansible.builtin.debug:
+    msg: >-
+      {{ dcv_start_page_check_url }}:
+      {% if dcv_start_page_mode == 'tailnet' %}state={{ dcv_start_page_state.json.state }}
+      ready={{ dcv_start_page_state.json.ready }} ({{ dcv_start_page_state.json.message }})
+      {%- else %}page answers; state endpoint requires a session (401 JSON as expected)
+      {%- endif %}
