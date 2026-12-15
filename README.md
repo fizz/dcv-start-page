@@ -21,13 +21,15 @@ This service removes that bottleneck:
 - The page offers a connection only when one will work: EC2 state is running, both EC2
   status checks pass, DNS is in sync (when DNS publishing is on) and DCV answers a TLS
   handshake. "Running" alone is not enough, because the OS and DCV need minutes more.
-- The service can start only the one tagged desktop, and the IAM policy enforces this
-  independently.
-- It fails closed: when it cannot identify the caller, cannot identify exactly one
-  instance, or cannot read health, it starts nothing and offers no connection.
+- When the tag matches several desktops, the page shows one row per desktop, each with
+  its own state, Start button and connect links.
+- The service can start only the tagged desktops, and the IAM policy enforces this
+  independently. A start request names its desktop; an id outside the tagged set is refused.
+- It fails closed: when it cannot identify the caller, finds no tagged instance, or cannot
+  read health, it starts nothing and offers no connection.
 
-It does **not** stop, reboot, resize or terminate instances, manage several desktops,
-proxy DCV traffic, issue certificates, or install the idle-stop mechanism.
+It does **not** stop, reboot, resize or terminate instances, proxy DCV traffic, issue
+certificates, or install the idle-stop mechanism.
 
 ## Identity modes
 
@@ -74,9 +76,9 @@ Use it when there is no mesh VPN and the page is on public HTTPS.
 | Route | Purpose |
 |---|---|
 | `GET /` | Status page. 500 with the "unknown" page when EC2 cannot be read |
-| `GET /api/status` | `{"state", "reason", "ready", "message"}` for polling; errors give `state: "unknown"` |
-| `POST /api/start` | Start the desktop; 303 to `/`, 403 unidentified, 500 when EC2 refuses |
-| `GET /connection-file` | `.dcv` file when ready (`application/x-dcv`); 503 plain text when not |
+| `GET /api/status` | `{"signature", "desktops": [...]}` for polling, plus `state`, `reason`, `ready`, `message` at the top level when there is one desktop or `?instance_id=` names one; errors give `state: "unknown"` |
+| `POST /api/start` | Start the desktop named by the form field `instance_id` (optional with one desktop); 303 to `/`, 400 malformed id, 403 unidentified or not a tagged desktop, 500 when EC2 refuses |
+| `GET /connection-file` | `.dcv` file when ready (`application/x-dcv`); `?instance_id=` is required with several desktops; 503 plain text when not ready |
 | `GET`/`POST /login`, `POST /logout` | Password mode only |
 
 Every response carries `Cache-Control: no-store`. While the desktop is starting, stopping
@@ -134,7 +136,8 @@ exits without binding.
 | `--instance-id` | `DCVSP_INSTANCE_ID` | not set | Fixed instance id, used only without a tag |
 | `--resolve-cache-seconds` | `DCVSP_RESOLVE_CACHE_SECONDS` | 60 | Resolve cache |
 | `--region` | `DCVSP_REGION` | `AWS_REGION` | AWS region |
-| `--dcv-host` | `DCVSP_DCV_HOST` | required | DCV host name users connect to |
+| `--dcv-host` | `DCVSP_DCV_HOST` | required | DCV host name users connect to, used when the tag matches one desktop with no host tag |
+| `--dcv-host-tag` | `DCVSP_DCV_HOST_TAG` | DcvHost | Instance tag that holds each desktop's own DCV host name |
 | `--dcv-port` | `DCVSP_DCV_PORT` | 443 | DCV port |
 | `--dcv-session` | `DCVSP_DCV_SESSION` | console | DCV session id |
 | `--dcv-web-path` | `DCVSP_DCV_WEB_PATH` | / | DCV web URL path |
@@ -191,10 +194,17 @@ dcv-start-page --mode password --region us-east-1 \
 
 Prefer the tag. A desktop is replaced routinely: hibernation, an instance type change and
 an image refresh each create a new instance, and a pinned id then refers to nothing. The tag
-lookup includes `pending`, `running`, `stopping` and `stopped` instances and requires
-exactly one match; zero or several matches give the "unknown" page and an event with the
-count and ids. All filters go in one `Filters` list, so they apply together. The resolved
-id is cached for 60 seconds and an `instance_changed` event records a replacement.
+lookup includes `pending`, `running`, `stopping` and `stopped` instances. No match gives
+the "unknown" page and an event with the count. All filters go in one `Filters` list, so
+they apply together. The resolved ids are cached for 60 seconds and an `instances_changed`
+event records a change in the set.
+
+Several matches give one row per desktop, labelled with its `Name` tag. Each desktop is
+reached at the host name in its own `DcvHost` tag (`--dcv-host-tag`); with one desktop and
+no such tag, `--dcv-host` is used, so a one-desktop page works as in 1.0. A running desktop
+with no host tag on a several-desktop page can be started but offers no connection. The DCV
+check probes each desktop's own host. DNS publishing manages only the `--dcv-host` record,
+so it applies only to the desktop reached at that name.
 
 Use the same tag in the IAM condition below, so that the button and the permission always
 refer to the same machine.

@@ -1,4 +1,4 @@
-"""Find the one target instance, read its state and status checks, and start it."""
+"""Find the target instances, read their state and status checks, and start one."""
 
 from __future__ import annotations
 
@@ -15,9 +15,12 @@ LOOKUP_STATES = ("pending", "running", "stopping", "stopped")
 # State reason codes that mean "AWS accepted the start but could not place the instance".
 START_FAILED_CODES = ("Server.InternalError", "Server.InsufficientInstanceCapacity")
 
+# The instance tag that names a desktop's own DCV host name.
+DEFAULT_HOST_TAG = "DcvHost"
+
 
 class ResolveError(Exception):
-    """The target could not be resolved to exactly one instance."""
+    """The target matched no instance."""
 
     def __init__(self, message: str, count: int | None = None, ids: list[str] | None = None):
         super().__init__(message)
@@ -35,6 +38,12 @@ class InstanceView:
     state: str
     reason: str
     reason_code: str
+    name: str = ""
+    dcv_host: str = ""
+
+    @property
+    def label(self) -> str:
+        return self.name or self.instance_id
 
     @property
     def start_failed(self) -> bool:
@@ -74,6 +83,13 @@ def describe_all(ec2_client, **kwargs) -> list[dict]:
     return instances
 
 
+def _tag(instance: dict, key: str) -> str:
+    for item in instance.get("Tags", []) or []:
+        if item.get("Key") == key:
+            return str(item.get("Value") or "")
+    return ""
+
+
 class InstanceResolver:
     def __init__(
         self,
@@ -95,9 +111,9 @@ class InstanceResolver:
         self.cache_seconds = cache_seconds
         self.clock = clock
         self._lock = threading.Lock()
-        self._cached_id: str | None = None
+        self._cached_ids: tuple[str, ...] = ()
         self._expires = 0.0
-        self._last_id: str | None = None
+        self._last_ids: tuple[str, ...] = ()
 
     def filters(self) -> list[dict]:
         return [
@@ -105,66 +121,70 @@ class InstanceResolver:
             {"Name": "instance-state-name", "Values": list(LOOKUP_STATES)},
         ]
 
-    def resolve(self) -> str:
+    def resolve_all(self) -> list[str]:
+        """Every instance id that the target matches, sorted. Raises ResolveError on none."""
         if not self.tag_key:
-            return self.fixed_id  # type: ignore[return-value]
+            return [self.fixed_id]  # type: ignore[list-item]
         with self._lock:
-            now = self.clock()
-            if self._cached_id and now < self._expires:
-                return self._cached_id
+            if self._cached_ids and self.clock() < self._expires:
+                return list(self._cached_ids)
         instances = describe_all(self.ec2, Filters=self.filters())
-        ids = sorted({item.get("InstanceId", "") for item in instances if item.get("InstanceId")})
-        if len(ids) != 1:
-            if not ids:
-                message = f"no instance has tag {self.tag_key}={self.tag_value} (0 matches)"
-            else:
-                message = (
-                    f"{len(ids)} instances have tag {self.tag_key}={self.tag_value}: "
-                    f"{', '.join(ids)}; exactly one is required"
-                )
-            raise ResolveError(message, count=len(ids), ids=ids)
-        resolved = ids[0]
+        ids = tuple(sorted({item.get("InstanceId", "") for item in instances
+                            if item.get("InstanceId")}))
+        if not ids:
+            raise ResolveError(
+                f"no instance has tag {self.tag_key}={self.tag_value} (0 matches)", count=0)
         with self._lock:
-            if self._last_id and self._last_id != resolved:
-                self.events.write("instance_changed", old_id=self._last_id, new_id=resolved)
-            self._last_id = resolved
-            self._cached_id = resolved
+            if self._last_ids and self._last_ids != ids:
+                self.events.write("instances_changed", old_ids=list(self._last_ids),
+                                  new_ids=list(ids))
+            self._last_ids = ids
+            self._cached_ids = ids
             self._expires = self.clock() + self.cache_seconds
-        return resolved
+        return list(ids)
 
     def forget(self) -> None:
         with self._lock:
-            self._cached_id = None
+            self._cached_ids = ()
             self._expires = 0.0
 
 
 class Desktop:
-    def __init__(self, ec2_client, resolver: InstanceResolver) -> None:
+    def __init__(self, ec2_client, resolver: InstanceResolver,
+                 host_tag: str = DEFAULT_HOST_TAG) -> None:
         self.ec2 = ec2_client
         self.resolver = resolver
+        self.host_tag = host_tag
 
-    def view(self) -> InstanceView:
-        """Read the current state. Raises ResolveError or DesktopError."""
-        instance_id = self.resolver.resolve()
+    def views(self) -> list[InstanceView]:
+        """Read the state of every target, in id order. Raises ResolveError or DesktopError."""
+        instance_ids = self.resolver.resolve_all()
         try:
-            instances = describe_all(self.ec2, InstanceIds=[instance_id])
+            instances = describe_all(self.ec2, InstanceIds=instance_ids)
         except Exception as error:
             self.resolver.forget()
             raise DesktopError(str(error)) from error
-        if len(instances) != 1:
+        by_id = {item.get("InstanceId"): item for item in instances}
+        if set(by_id) != set(instance_ids):
             self.resolver.forget()
-            raise DesktopError(f"describe returned {len(instances)} instances for {instance_id}")
-        instance = instances[0]
-        state = (instance.get("State") or {}).get("Name") or "unknown"
-        if state in ("shutting-down", "terminated"):
-            # The cached id points at a replaced instance; look again next time.
-            self.resolver.forget()
-        return InstanceView(
-            instance_id=instance_id,
-            state=state,
-            reason=instance.get("StateTransitionReason") or "",
-            reason_code=(instance.get("StateReason") or {}).get("Code") or "",
-        )
+            raise DesktopError(
+                f"describe returned {len(by_id)} instances for {len(instance_ids)} ids")
+        views = []
+        for instance_id in instance_ids:
+            instance = by_id[instance_id]
+            state = (instance.get("State") or {}).get("Name") or "unknown"
+            if state in ("shutting-down", "terminated"):
+                # A cached id points at a replaced instance; look again next time.
+                self.resolver.forget()
+            views.append(InstanceView(
+                instance_id=instance_id,
+                state=state,
+                reason=instance.get("StateTransitionReason") or "",
+                reason_code=(instance.get("StateReason") or {}).get("Code") or "",
+                name=_tag(instance, "Name"),
+                dcv_host=_tag(instance, self.host_tag),
+            ))
+        return views
 
     def status_checks(self, instance_id: str) -> StatusChecks | None:
         """Return the two status checks, or None when AWS has not started them."""

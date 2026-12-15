@@ -24,6 +24,10 @@ MESSAGE_CHECKS_UNREADABLE = (
 MESSAGE_DCV_PENDING = (
     "The desktop is up. Waiting for its remote display service (DCV) to answer."
 )
+MESSAGE_NO_HOST = (
+    "The desktop is running, but this page does not know its address, so it cannot offer "
+    "a connection. Tell the person who looks after the desktop."
+)
 
 
 @dataclass(frozen=True)
@@ -72,7 +76,7 @@ class ReadinessChecker:
         events: EventLog,
         throttle: Throttle,
         dns: DnsPublisher | None = None,
-        dcv_probe: Callable[[], bool] | None = None,
+        dcv_probe: Callable[[str], bool] | None = None,
     ) -> None:
         self.desktop = desktop
         self.events = events
@@ -80,9 +84,18 @@ class ReadinessChecker:
         self.dns = dns
         self.dcv_probe = dcv_probe
 
-    def evaluate(self, view: InstanceView) -> Readiness:
+    def _publishes(self, host: str) -> bool:
+        """True when the DNS publisher owns this host's record."""
+        if self.dns is None:
+            return False
+        return host.rstrip(".").lower() + "." == self.dns.record_name.lower()
+
+    def evaluate(self, view: InstanceView, host: str) -> Readiness:
+        """Decide readiness of one desktop, reached at host."""
         if view.state != "running":
             return Readiness(False, MESSAGE_NOT_RUNNING)
+        if not host:
+            return Readiness(False, MESSAGE_NO_HOST)
         try:
             checks = self.desktop.status_checks(view.instance_id)
         except Exception as error:  # noqa: BLE001 - fail closed
@@ -93,7 +106,7 @@ class ReadinessChecker:
         result = status_check_readiness(checks)
         if not result.ready:
             return result
-        if self.dns is not None:
+        if self.dns is not None and self._publishes(host):
             try:
                 dns_status = self.dns.check()
             except Exception:  # noqa: BLE001 - fail closed
@@ -102,7 +115,7 @@ class ReadinessChecker:
                 return Readiness(False, dns_status.message)
         if self.dcv_probe is not None:
             try:
-                reachable = self.dcv_probe()
+                reachable = self.dcv_probe(host)
             except Exception:  # noqa: BLE001 - fail closed
                 reachable = False
             if not reachable:

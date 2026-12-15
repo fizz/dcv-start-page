@@ -2,7 +2,7 @@ import json
 
 import pytest
 from conftest import INSTANCE_ID, TAG_KEY, TAG_VALUE, USER_ADDRESS, build_harness
-from fakes import client_error, make_instance
+from fakes import client_error
 
 from dcv_start_page.app import App
 from dcv_start_page.ec2 import Desktop, InstanceResolver
@@ -71,14 +71,14 @@ def test_unknown_row_when_ec2_cannot_be_read(tmp_path):
     assert events_of(harness, "state_read_failed")
 
 
-def test_unknown_row_when_tag_matches_several(tmp_path):
+def test_unknown_row_when_tag_matches_nothing(tmp_path):
     harness = build_harness(tmp_path)
-    harness.ec2.instances.append(
-        make_instance("i-0fedcba9876543210", "running", {TAG_KEY: TAG_VALUE}))
+    harness.ec2.instances = []
     response = harness.request("GET", "/")
     assert response.status == 500
-    record = events_of(harness, "state_read_failed")[0]
-    assert record["count"] == 2
+    assert "No desktop matches this page" in body_text(response)
+    assert "Reload this page" not in body_text(response)
+    assert events_of(harness, "state_read_failed")[0]["count"] == 0
 
 
 def test_running_not_ready_shows_the_readiness_message(tmp_path):
@@ -132,8 +132,13 @@ def test_status_json(tmp_path):
     response = harness.request("GET", "/api/status")
     assert response.status == 200
     assert response.content_type == "application/json"
-    assert json.loads(response.body) == {"state": "running", "reason": "", "ready": True,
-                                         "message": "The desktop is ready. Connect below."}
+    document = json.loads(response.body)
+    one = {"state": "running", "reason": "", "ready": True,
+           "message": "The desktop is ready. Connect below."}
+    # The 1.0 fields stay at the top level when the page has one desktop.
+    assert {key: document[key] for key in one} == one
+    assert document["desktops"] == [{"instance_id": INSTANCE_ID, "name": "", **one}]
+    assert document["signature"] == f"{INSTANCE_ID}:running:true"
 
 
 def test_status_json_unknown_is_200(tmp_path):
@@ -318,7 +323,7 @@ def test_ready_page_offers_three_ways_in_order(tmp_path):
 
 
 def test_dcv_probe_gates_the_connect_offer(tmp_path):
-    harness = build_harness(tmp_path, state="running", dcv_probe=lambda: False)
+    harness = build_harness(tmp_path, state="running", dcv_probe=lambda host: False)
     text = body_text(harness.request("GET", "/"))
     assert "Preparing the connection" in text
     assert "dcv://" not in text

@@ -61,8 +61,11 @@ OPTIONS: tuple[Option, ...] = (
     Option("region", "str", None,
            "AWS region. Falls back to AWS_REGION, then AWS_DEFAULT_REGION.", "target", "REGION"),
     # DCV
-    Option("dcv_host", "str", None, "Host name of the DCV server that users connect to.",
-           "dcv", "HOST"),
+    Option("dcv_host", "str", None,
+           "Host name of the DCV server that users connect to. With several desktops, each "
+           "one's own host tag (--dcv-host-tag) is used instead.", "dcv", "HOST"),
+    Option("dcv_host_tag", "str", "DcvHost",
+           "Instance tag that holds a desktop's own DCV host name.", "dcv", "KEY"),
     Option("dcv_port", "int", 443, "DCV port.", "dcv", "PORT"),
     Option("dcv_session", "str", "console", "DCV session id.", "dcv", "ID"),
     Option("dcv_web_path", "str", "/", "DCV web URL path.", "dcv", "PATH"),
@@ -204,6 +207,7 @@ class Config:
     title: str
     idle_text: str
     check_config: bool = False
+    dcv_host_tag: str = "DcvHost"
 
     @property
     def tls_enabled(self) -> bool:
@@ -386,6 +390,8 @@ def validate(config: Config) -> list[str]:
         problems.append("--dcv-host is required")
     elif not HOSTNAME_PATTERN.match(config.dcv_host):
         problems.append(f"--dcv-host is not a valid host name: {config.dcv_host!r}")
+    if not config.dcv_host_tag or len(config.dcv_host_tag) > 128:
+        problems.append("--dcv-host-tag must be 1-128 characters")
     if not 1 <= config.dcv_port <= 65535:
         problems.append("--dcv-port must be 1-65535")
     if not SESSION_ID_PATTERN.match(config.dcv_session or ""):

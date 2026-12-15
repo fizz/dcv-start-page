@@ -4,6 +4,27 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.1.0] - unreleased
+
+### Added
+
+- Several desktops behind one tag: the page shows one row per desktop, labelled with its
+  `Name` tag, each with its own state, Start button and connect links.
+- `--dcv-host-tag` (default `DcvHost`): the instance tag that holds each desktop's own DCV
+  host name. The DCV check probes that host.
+- `instance_id` on `POST /api/start`, `GET /api/status` and `GET /connection-file`. A start
+  for an id outside the tagged set is refused and logged as `refused` / `not_a_target`.
+- `GET /api/status` returns `signature` and a `desktops` list; the page polls on the
+  signature.
+
+### Changed
+
+- The tag lookup no longer requires exactly one match. Several matches are listed; only no
+  match gives the "unknown" page, which now says that no desktop matches the setting.
+- The event for a change in the resolved instances is `instances_changed`, with `old_ids`
+  and `new_ids`; 1.0 wrote `instance_changed` with `old_id` and `new_id`.
+- One desktop with no host tag renders as in 1.0, using `--dcv-host`.
+
 ## [1.0.0] - 2026-12-07
 
 ### Added

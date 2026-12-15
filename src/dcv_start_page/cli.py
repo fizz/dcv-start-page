@@ -47,7 +47,7 @@ def build_app(config: Config, events: EventLog):
         tag_key=config.tag_key, tag_value=config.tag_value, instance_id=config.instance_id,
         cache_seconds=config.resolve_cache_seconds,
     )
-    desktop = Desktop(ec2_client, resolver)
+    desktop = Desktop(ec2_client, resolver, host_tag=config.dcv_host_tag)
     mesh = MeshClient(config.tailscale_bin) if (
         config.mode == "tailnet" or config.dns_enabled) else None
 
@@ -63,8 +63,8 @@ def build_app(config: Config, events: EventLog):
         )
     dcv_probe = None
     if config.dcv_check:
-        def dcv_probe() -> bool:
-            return tls_probe(config.dcv_host, config.dcv_port, config.dcv_check_timeout)
+        def dcv_probe(host: str) -> bool:
+            return tls_probe(host, config.dcv_port, config.dcv_check_timeout)
 
     readiness = ReadinessChecker(desktop, events, Throttle(60.0), dns=dns, dcv_probe=dcv_probe)
 

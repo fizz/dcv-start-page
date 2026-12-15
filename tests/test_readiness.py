@@ -20,6 +20,7 @@ from dcv_start_page.readiness import (
 from dcv_start_page.tailnet import MeshClient
 
 RUNNING = InstanceView(INSTANCE_ID, "running", "", "")
+HOST = "desktop.example.com"
 
 
 @pytest.mark.parametrize(
@@ -62,15 +63,15 @@ def checker_for(tmp_path, checks=("ok", "ok"), dns=None, dcv_probe=None, state="
 def test_not_running_is_never_ready(tmp_path):
     checker, ec2, _ = checker_for(tmp_path)
     for state in ("pending", "stopping", "stopped", "unknown"):
-        assert not checker.evaluate(InstanceView(INSTANCE_ID, state, "", "")).ready
+        assert not checker.evaluate(InstanceView(INSTANCE_ID, state, "", ""), HOST).ready
     assert ec2.status_calls == []
 
 
 def test_unreadable_checks_are_not_ready_and_logged_once_a_minute(tmp_path):
     checker, ec2, events = checker_for(tmp_path)
     ec2.status_error = client_error("RequestLimitExceeded", "slow down")
-    first = checker.evaluate(RUNNING)
-    second = checker.evaluate(RUNNING)
+    first = checker.evaluate(RUNNING, HOST)
+    second = checker.evaluate(RUNNING, HOST)
     assert not first.ready and not second.ready
     assert first.message == MESSAGE_CHECKS_UNREADABLE
     lines = [json.loads(line) for line in open(events.path)]
@@ -79,26 +80,26 @@ def test_unreadable_checks_are_not_ready_and_logged_once_a_minute(tmp_path):
 
 def test_dcv_reachability_gates_readiness(tmp_path):
     reachable = {"value": False}
-    checker, _, _ = checker_for(tmp_path, dcv_probe=lambda: reachable["value"])
-    result = checker.evaluate(RUNNING)
+    checker, _, _ = checker_for(tmp_path, dcv_probe=lambda host: reachable["value"])
+    result = checker.evaluate(RUNNING, HOST)
     assert not result.ready and result.message == MESSAGE_DCV_PENDING
     reachable["value"] = True
-    assert checker.evaluate(RUNNING).ready
+    assert checker.evaluate(RUNNING, HOST).ready
 
 
 def test_dcv_probe_exception_fails_closed(tmp_path):
-    def broken():
+    def broken(host):
         raise RuntimeError("boom")
 
     checker, _, _ = checker_for(tmp_path, dcv_probe=broken)
-    assert not checker.evaluate(RUNNING).ready
+    assert not checker.evaluate(RUNNING, HOST).ready
 
 
 def test_dcv_probe_not_called_until_checks_pass(tmp_path):
     calls = []
     checker, _, _ = checker_for(tmp_path, checks=("ok", "initializing"),
-                                dcv_probe=lambda: calls.append(1) or True)
-    assert not checker.evaluate(RUNNING).ready
+                                dcv_probe=lambda host: calls.append(host) or True)
+    assert not checker.evaluate(RUNNING, HOST).ready
     assert calls == []
 
 
@@ -202,15 +203,15 @@ def test_dns_ambiguous_peer_is_not_ready(tmp_path):
 def test_readiness_waits_for_dns(tmp_path):
     publisher, route53, _, clock, _ = dns_publisher(tmp_path, [dict(PEER)])
     checker, _, _ = checker_for(tmp_path, dns=publisher)
-    assert not checker.evaluate(RUNNING).ready
+    assert not checker.evaluate(RUNNING, HOST).ready
     route53.status = "INSYNC"
-    assert not checker.evaluate(RUNNING).ready
+    assert not checker.evaluate(RUNNING, HOST).ready
     clock.advance(301)
-    assert checker.evaluate(RUNNING).ready
+    assert checker.evaluate(RUNNING, HOST).ready
 
 
 def test_dns_not_consulted_before_status_checks_pass(tmp_path):
     publisher, route53, _, _, _ = dns_publisher(tmp_path, [dict(PEER)])
     checker, _, _ = checker_for(tmp_path, checks=None, dns=publisher)
-    assert not checker.evaluate(RUNNING).ready
+    assert not checker.evaluate(RUNNING, HOST).ready
     assert route53.changes == []

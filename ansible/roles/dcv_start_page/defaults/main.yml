@@ -13,6 +13,8 @@ dcv_start_page_resolve_cache_seconds: 60
 
 # DCV endpoint that users connect to.
 dcv_start_page_dcv_host: ""
+# Instance tag that holds each desktop's own DCV host name (needed with several desktops).
+dcv_start_page_dcv_host_tag: DcvHost
 dcv_start_page_dcv_port: 443
 dcv_start_page_dcv_session: console
 dcv_start_page_dcv_web_path: /
@@ -63,7 +65,7 @@ dcv_start_page_log_dir: /var/log/dcv-start-page
 # OS packages). The role creates the virtual environment with it and downloads nothing.
 dcv_start_page_python: /usr/bin/python3
 # Version installed from the wheelhouse. Keep equal to the version in pyproject.toml.
-dcv_start_page_version: "1.0.0"
+dcv_start_page_version: "1.1.0"
 
 # Wheelhouse: this package's wheel plus every runtime dependency, one subdirectory per
 # CPU architecture (<wheelhouse_dir>/<arch>/). The host installs only from it, with
