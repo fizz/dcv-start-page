@@ -7,7 +7,7 @@ import secrets
 import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlsplit
 
 from dcv_start_page.auth import (
     RateLimiter,
@@ -19,11 +19,13 @@ from dcv_start_page.auth import (
     password_matches,
     read_cookie,
 )
-from dcv_start_page.config import Config
+from dcv_start_page.config import INSTANCE_ID_PATTERN, Config
 from dcv_start_page.ec2 import Desktop, InstanceView, ResolveError
 from dcv_start_page.events import EventLog, Throttle, parse_utc_iso
 from dcv_start_page.pages import (
+    READ_FAILURE_TEXT,
     ConnectInfo,
+    DesktopModel,
     PageModel,
     Viewer,
     human_age,
@@ -46,6 +48,17 @@ def page_csp(nonce: str) -> str:
         "base-uri 'none'"
     )
 ERROR_TEXT_LIMIT = 300
+NO_MATCH_TEXT = ("No desktop matches this page's setting. "
+                 "Tell the person who looks after the desktop.")
+
+
+@dataclass(frozen=True)
+class Entry:
+    """One desktop as the page sees it."""
+
+    view: InstanceView
+    readiness: Readiness
+    connect: ConnectInfo | None
 
 
 @dataclass
@@ -106,12 +119,6 @@ class App:
         self.password_auth = password_auth
         self.clock = clock
         self.error_throttle = Throttle(60.0)
-        self.connect = ConnectInfo(
-            host=config.dcv_host or "",
-            port=config.dcv_port,
-            session=config.dcv_session,
-            web_path=config.dcv_web_path,
-        )
 
     # ----- helpers -------------------------------------------------------------------
 
@@ -174,29 +181,64 @@ class App:
         scheme = "https" if request.tls else "http"
         return f"{scheme}://{host}"
 
-    def read(self) -> tuple[InstanceView | None, Readiness]:
-        """Read EC2 state and readiness. On failure: (None, not ready), plus an event."""
+    def connect_for(self, view: InstanceView, alone: bool) -> ConnectInfo | None:
+        """The desktop's own host tag, else the configured host when it is the only one."""
+        host = view.dcv_host or (self.config.dcv_host if alone else "")
+        if not host:
+            return None
+        return ConnectInfo(host=host, port=self.config.dcv_port,
+                           session=self.config.dcv_session, web_path=self.config.dcv_web_path)
+
+    def read(self) -> tuple[list[Entry], str]:
+        """Read every desktop. On failure: ([], a message for the page), plus an event."""
         try:
-            view = self.desktop.view()
+            views = self.desktop.views()
         except ResolveError as error:
             if self.error_throttle.allow("resolve:" + str(error)):
                 self.events.write("state_read_failed", target=self.config.target_label,
                                   count=error.count, ids=error.ids,
                                   error=str(error)[:ERROR_TEXT_LIMIT])
-            return None, Readiness(False, "The desktop's state cannot be read.")
+            return [], NO_MATCH_TEXT if error.count == 0 else READ_FAILURE_TEXT
         except Exception as error:  # noqa: BLE001 - fail closed
             if self.error_throttle.allow("read:" + type(error).__name__):
                 self.events.write("state_read_failed", target=self.config.target_label,
                                   error=str(error)[:ERROR_TEXT_LIMIT])
-            return None, Readiness(False, "The desktop's state cannot be read.")
-        try:
-            readiness = self.readiness.evaluate(view)
-        except Exception:  # noqa: BLE001 - fail closed
-            readiness = Readiness(False, "Readiness cannot be decided at the moment.")
-        return view, readiness
+            return [], READ_FAILURE_TEXT
+        alone = len(views) == 1
+        entries = []
+        for view in views:
+            connect = self.connect_for(view, alone)
+            try:
+                readiness = self.readiness.evaluate(view, connect.host if connect else "")
+            except Exception:  # noqa: BLE001 - fail closed
+                readiness = Readiness(False, "Readiness cannot be decided at the moment.")
+            entries.append(Entry(view, readiness, connect))
+        return entries, ""
 
-    def _last_start_text(self) -> str:
-        record = self.events.last_event("started")
+    @staticmethod
+    def _requested_id(request: Request) -> str | None:
+        """The instance_id a request names: query string for GET, form body for POST."""
+        if request.method.upper() == "POST":
+            if len(request.body) > MAX_BODY_BYTES:
+                return None
+            source = request.body.decode("utf-8", "replace")
+        else:
+            source = urlsplit(request.path).query
+        values = parse_qs(source, max_num_fields=10).get("instance_id") or []
+        return values[0] if values else None
+
+    @staticmethod
+    def _pick(entries: list[Entry], wanted: str | None) -> Entry | None:
+        """The entry a request means: the named one, or the only one when none is named."""
+        if wanted is None:
+            return entries[0] if len(entries) == 1 else None
+        for entry in entries:
+            if entry.view.instance_id == wanted:
+                return entry
+        return None
+
+    def _last_start_text(self, instance_id: str) -> str:
+        record = self.events.last_event("started", instance_id=instance_id)
         if not record:
             return ""
         started_at = parse_utc_iso(str(record.get("ts", "")))
@@ -255,13 +297,23 @@ class App:
         caller = self.identify(request)
         if self.password_mode and not caller.identified:
             return self._redirect("/login")
-        view, readiness = self.read()
-        if view is None:
-            state = "unknown"
-            ec2_state = "unknown"
-        else:
-            state = page_state(view.state, view.start_failed, readiness.ready)
-            ec2_state = view.state
+        entries, failure = self.read()
+        desktops = []
+        for entry in entries:
+            view = entry.view
+            state = page_state(view.state, view.start_failed, entry.readiness.ready,
+                               has_host=entry.connect is not None)
+            desktops.append(DesktopModel(
+                instance_id=view.instance_id,
+                label=view.label,
+                page_state=state,
+                ec2_state=view.state,
+                ready=entry.readiness.ready,
+                message=entry.readiness.message,
+                connect=entry.connect,
+                last_start_text=(self._last_start_text(view.instance_id)
+                                 if state == "pending" else ""),
+            ))
         viewer = Viewer(
             mode=self.config.mode,
             identified=caller.identified,
@@ -269,41 +321,50 @@ class App:
             label=caller.label,
             address=caller.source,
         )
-        model = PageModel(
-            title=self.config.title,
-            idle_text=self.config.idle_text,
-            page_state=state,
-            ec2_state=ec2_state,
-            ready=readiness.ready,
-            message=readiness.message,
-            viewer=viewer,
-            connect=self.connect,
-            last_start_text=self._last_start_text() if state == "pending" else "",
-        )
+        model = PageModel(title=self.config.title, idle_text=self.config.idle_text,
+                          viewer=viewer, desktops=tuple(desktops), failure=failure)
         nonce = secrets.token_urlsafe(16)
-        status = 500 if state == "unknown" else 200
+        status = 500 if not desktops or any(d.page_state == "unknown" for d in desktops) \
+            else 200
         return self._html(status, render_status_page(model, nonce), nonce=nonce)
+
+    @staticmethod
+    def _desktop_document(entry: Entry) -> dict:
+        return {"instance_id": entry.view.instance_id, "name": entry.view.name,
+                "state": entry.view.state, "reason": entry.view.reason,
+                "ready": entry.readiness.ready, "message": entry.readiness.message}
 
     def status_json(self, request: Request) -> Response:
         if self.password_mode and self._session(request) is None:
             return self._json(401, {"error": "sign-in required"})
-        view, readiness = self.read()
-        if view is None:
+        entries, failure = self.read()
+        if not entries:
             return self._json(200, {"state": "unknown", "reason": "", "ready": False,
-                                    "message": readiness.message})
-        return self._json(200, {"state": view.state, "reason": view.reason,
-                                "ready": readiness.ready, "message": readiness.message})
+                                    "message": failure, "signature": "unknown",
+                                    "desktops": []})
+        signature = ";".join(
+            f"{e.view.instance_id}:{e.view.state}:{'true' if e.readiness.ready else 'false'}"
+            for e in entries)
+        document: dict = {"signature": signature,
+                          "desktops": [self._desktop_document(e) for e in entries]}
+        chosen = self._pick(entries, self._requested_id(request))
+        if chosen is not None:
+            # One desktop: the 1.0 fields stay at the top level.
+            document.update({key: value for key, value in self._desktop_document(chosen).items()
+                             if key in ("state", "reason", "ready", "message")})
+        return self._json(200, document)
 
     def connection_file(self, request: Request) -> Response:
         if self.password_mode and self._session(request) is None:
             return self._redirect("/login")
-        view, readiness = self.read()
-        if view is None or not readiness.ready:
+        entries, _ = self.read()
+        entry = self._pick(entries, self._requested_id(request))
+        if entry is None or entry.connect is None or not entry.readiness.ready:
             return self._text(
                 503, "The desktop is not ready for a connection yet. "
                      "Open the start page, wait until it says ready, then try again.\n")
-        filename = f"{self.connect.host}.dcv"
-        return Response(200, self.connect.connection_file().encode("utf-8"),
+        filename = f"{entry.connect.host}.dcv"
+        return Response(200, entry.connect.connection_file().encode("utf-8"),
                         "application/x-dcv",
                         [("Content-Disposition", f"attachment; filename=\"{filename}\"")])
 
@@ -322,13 +383,23 @@ class App:
                 403, "Refused",
                 "Your address is not recognised on the private network, so nothing was "
                 "started.")
-        view, _ = self.read()
-        if view is None:
-            nonce = secrets.token_urlsafe(16)
-            return self._html(500, render_message_page(
-                self.config.title, "Unknown",
-                "The desktop's state cannot be read, so nothing was started.", nonce),
-                nonce=nonce)
+        wanted = self._requested_id(request)
+        if wanted is not None and not INSTANCE_ID_PATTERN.match(wanted):
+            self.events.write("refused", reason="bad_instance_id", identity=caller.identity,
+                              source=caller.source)
+            return self._message(400, "Refused", "That is not a desktop. Nothing was started.")
+        entries, failure = self.read()
+        if not entries:
+            return self._message(500, "Unknown", f"{failure} Nothing was started.")
+        entry = self._pick(entries, wanted)
+        if entry is None:
+            # Either an id outside the tagged set, or no id when there are several.
+            self.events.write("refused", reason="not_a_target", requested=wanted,
+                              identity=caller.identity, source=caller.source)
+            return self._message(403, "Refused",
+                                 "This page does not look after that desktop. "
+                                 "Nothing was started.")
+        view = entry.view
         fields = {
             "identity": caller.identity,
             "display_name": caller.display_name or None,

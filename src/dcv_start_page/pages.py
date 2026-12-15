@@ -42,6 +42,8 @@ input{width:100%;font:inherit;padding:.6rem;border-radius:8px;border:1px solid v
 background:var(--bg);color:var(--text)}
 .who{font-size:.9rem;color:var(--muted);margin-top:1rem}
 .who form{display:inline}
+.desktop{border-top:1px solid var(--border);padding-top:1rem;margin-top:1rem}
+.desktop h2{font-size:1.1rem;margin:0 0 .5rem}
 @media (prefers-reduced-motion:reduce){*,*::before{animation:none!important;
 transition:none!important}}
 """
@@ -51,21 +53,18 @@ transition:none!important}}
 SCRIPT = """
 (function(){
 var body=document.body;
-var shown=body.getAttribute('data-state');
-var ready=body.getAttribute('data-ready')==='true';
+var shown=body.getAttribute('data-signature');
 if(body.getAttribute('data-poll')==='1'&&window.fetch){
 setInterval(function(){
 fetch('/api/status',{credentials:'same-origin',cache:'no-store',
 headers:{'Accept':'application/json'}}).then(function(response){
 if(!response.ok){throw new Error('poll');}return response.json();
 }).then(function(status){
-if(status.state!==shown||(status.state==='running'&&status.ready&&!ready)){
-window.location.assign('/');}
+if(status.signature!==shown){window.location.assign('/');}
 }).catch(function(){});
 },POLL_MS);
 }
-var native=document.getElementById('open-native');
-if(native){
+Array.prototype.forEach.call(document.querySelectorAll('.open-native'),function(native){
 native.addEventListener('click',function(event){
 event.preventDefault();
 var left=false;
@@ -78,7 +77,7 @@ setTimeout(function(){
 if(!left&&!document.hidden){window.location.href=native.getAttribute('data-fallback');}
 },FALLBACK_MS);
 });
-}
+});
 })();
 """.replace("POLL_MS", str(POLL_INTERVAL_MS)).replace("FALLBACK_MS", str(NATIVE_FALLBACK_MS))
 
@@ -137,20 +136,44 @@ class Viewer:
     address: str = ""
 
 
+# The message for a read failure with no more specific cause (an EC2 API error).
+READ_FAILURE_TEXT = "The desktop's state cannot be read."
+
+
+@dataclass(frozen=True)
+class DesktopModel:
+    """One desktop's row."""
+
+    instance_id: str
+    label: str
+    page_state: str  # stopped, start_failed, pending, stopping, preparing, no_host, ready
+    ec2_state: str
+    ready: bool
+    message: str
+    connect: ConnectInfo | None
+    last_start_text: str = ""
+
+    @property
+    def signature(self) -> str:
+        return f"{self.instance_id}:{self.ec2_state}:{'true' if self.ready else 'false'}"
+
+
 @dataclass(frozen=True)
 class PageModel:
     title: str
     idle_text: str
-    page_state: str  # stopped, start_failed, pending, stopping, preparing, ready, unknown
-    ec2_state: str
-    ready: bool
-    message: str
     viewer: Viewer
-    connect: ConnectInfo
-    last_start_text: str = ""
+    desktops: tuple[DesktopModel, ...] = ()
+    failure: str = ""  # set when no desktop could be read
+
+    @property
+    def signature(self) -> str:
+        if not self.desktops:
+            return "unknown"
+        return ";".join(desktop.signature for desktop in self.desktops)
 
 
-def page_state(ec2_state: str, start_failed: bool, ready: bool) -> str:
+def page_state(ec2_state: str, start_failed: bool, ready: bool, has_host: bool = True) -> str:
     if ec2_state == "stopped":
         return "start_failed" if start_failed else "stopped"
     if ec2_state == "pending":
@@ -158,6 +181,8 @@ def page_state(ec2_state: str, start_failed: bool, ready: bool) -> str:
     if ec2_state == "stopping":
         return "stopping"
     if ec2_state == "running":
+        if not has_host:
+            return "no_host"
         return "ready" if ready else "preparing"
     return "unknown"
 
@@ -194,10 +219,11 @@ def _viewer_line(viewer: Viewer) -> str:
     )
 
 
-def _start_form(label: str, enabled: bool) -> str:
+def _start_form(label: str, enabled: bool, instance_id: str) -> str:
     disabled = "" if enabled else " disabled"
     return (
         "<form method=\"post\" action=\"/api/start\">"
+        f"<input type=\"hidden\" name=\"instance_id\" value=\"{escape(instance_id)}\">"
         f"<button type=\"submit\"{disabled}>{escape(label)}</button></form>"
     )
 
@@ -206,70 +232,101 @@ def _disabled(label: str) -> str:
     return f"<button type=\"button\" disabled>{escape(label)}</button>"
 
 
-def render_status_page(model: PageModel, nonce: str) -> str:
-    idle = escape(model.idle_text)
-    idle_note = (
-        f"The desktop stops itself after {idle} with nobody connected."
-    )
-    can_start = model.viewer.identified
-    state = model.page_state
+def _desktop_parts(desktop: DesktopModel, can_start: bool, idle_note: str,
+                   file_href: str) -> tuple[tuple[str, str], str, str]:
+    """Badge, note (HTML) and actions (HTML) of one desktop."""
+    state = desktop.page_state
+    idle = f" {idle_note}" if idle_note else ""
     if state == "stopped":
-        badge = ("Stopped", "neutral")
-        note = f"The desktop is switched off. Start it here. {idle_note}"
-        actions = _start_form("Start the desktop", can_start)
-    elif state == "start_failed":
-        badge = ("Start failed", "error")
+        return (("Stopped", "neutral"), f"The desktop is switched off. Start it here.{idle}",
+                _start_form("Start the desktop", can_start, desktop.instance_id))
+    if state == "start_failed":
         note = (
             "AWS accepted the last start but could not place the desktop, so it went back "
             "to stopped. This is usually a short-lived capacity problem in AWS, not a fault "
             "in this page. Try again in a minute or two."
         )
-        actions = _start_form("Try again", can_start)
-    elif state == "pending":
-        badge = ("Starting", "warn animated")
+        return (("Start failed", "error"), note,
+                _start_form("Try again", can_start, desktop.instance_id))
+    if state == "pending":
         note = "Start-up takes a few minutes. This page updates itself."
-        if model.last_start_text:
-            note += " " + escape(model.last_start_text)
-        actions = _disabled("Starting...")
-    elif state == "stopping":
-        badge = ("Shutting down", "warn animated")
-        note = "The desktop is shutting down. Wait until it has stopped, then start it again."
-        actions = _disabled("Shutting down...")
-    elif state == "preparing":
-        badge = ("Running", "good")
-        note = f"{escape(model.message)} This page updates itself. {idle_note}"
-        actions = _disabled("Preparing the connection...")
-    elif state == "ready":
-        badge = ("Running", "good")
-        note = f"The desktop is ready. {idle_note}"
-        connect = model.connect
+        if desktop.last_start_text:
+            note += " " + escape(desktop.last_start_text)
+        return ("Starting", "warn animated"), note, _disabled("Starting...")
+    if state == "stopping":
+        return (("Shutting down", "warn animated"),
+                "The desktop is shutting down. Wait until it has stopped, then start it again.",
+                _disabled("Shutting down..."))
+    if state == "preparing":
+        return (("Running", "good"),
+                f"{escape(desktop.message)} This page updates itself.{idle}",
+                _disabled("Preparing the connection..."))
+    if state == "no_host":
+        return ("Running", "good"), escape(desktop.message), ""
+    if state == "ready" and desktop.connect is not None:
+        connect = desktop.connect
         actions = (
-            f"<a class=\"button\" id=\"open-native\" href=\"{escape(connect.native_uri)}\" "
+            f"<a class=\"button open-native\" href=\"{escape(connect.native_uri)}\" "
             f"data-fallback=\"{escape(connect.browser_url)}\">Open in the DCV viewer</a>"
-            "<a class=\"button secondary\" href=\"/connection-file\">"
+            f"<a class=\"button secondary\" href=\"{escape(file_href)}\">"
             "Download a connection file</a>"
             f"<a class=\"button secondary\" href=\"{escape(connect.browser_url)}\">"
             "Open in the browser</a>"
         )
-    else:
-        badge = ("Unknown", "error")
-        note = (
-            "The desktop's state cannot be read at the moment. Reload this page in a minute. "
-            "If this continues, tell the person who looks after the desktop."
+        return ("Running", "good"), f"The desktop is ready.{idle}", actions
+    return (("Unknown", "error"),
+            "The desktop's state cannot be read at the moment. Reload this page in a minute.",
+            "")
+
+
+def _failure_note(message: str) -> str:
+    if message and message != READ_FAILURE_TEXT:
+        # A configuration fault: reloading cannot fix it, so do not suggest it.
+        return escape(message)
+    return (
+        "The desktop's state cannot be read at the moment. Reload this page in a "
+        "minute. If this continues, tell the person who looks after the desktop."
+    )
+
+
+def render_status_page(model: PageModel, nonce: str) -> str:
+    idle_note = f"The desktop stops itself after {escape(model.idle_text)} with nobody connected."
+    can_start = model.viewer.identified
+    poll = "1" if any(d.page_state in POLLING_STATES for d in model.desktops) else "0"
+    body_attributes = f" data-signature=\"{escape(model.signature)}\" data-poll=\"{poll}\""
+    heading = f"<h1>{escape(model.title)}</h1>"
+    if not model.desktops:
+        content = (
+            f"{heading}<p><span class=\"badge error\">Unknown</span></p>"
+            f"<p class=\"note\">{_failure_note(model.failure)}</p>"
+            "<div class=\"actions\"></div>"
         )
-        actions = ""
-    poll = "1" if state in POLLING_STATES else "0"
-    body_attributes = (
-        f" data-state=\"{escape(model.ec2_state)}\""
-        f" data-ready=\"{'true' if model.ready else 'false'}\" data-poll=\"{poll}\""
-    )
-    content = (
-        f"<h1>{escape(model.title)}</h1>"
-        f"<p><span class=\"badge {badge[1]}\">{escape(badge[0])}</span></p>"
-        f"<p class=\"note\">{note}</p>"
-        f"<div class=\"actions\">{actions}</div>"
-        f"{_viewer_line(model.viewer)}"
-    )
+    elif len(model.desktops) == 1:
+        badge, note, actions = _desktop_parts(model.desktops[0], can_start, idle_note,
+                                              "/connection-file")
+        content = (
+            f"{heading}<p><span class=\"badge {badge[1]}\">{escape(badge[0])}</span></p>"
+            f"<p class=\"note\">{note}</p>"
+            f"<div class=\"actions\">{actions}</div>"
+        )
+    else:
+        rows = []
+        for desktop in model.desktops:
+            file_href = f"/connection-file?instance_id={desktop.instance_id}"
+            badge, note, actions = _desktop_parts(desktop, can_start, "", file_href)
+            rows.append(
+                f"<section class=\"desktop\"><h2>{escape(desktop.label)}</h2>"
+                f"<p><span class=\"badge {badge[1]}\">{escape(badge[0])}</span></p>"
+                f"<p class=\"note\">{note}</p>"
+                f"<div class=\"actions\">{actions}</div></section>"
+            )
+        each = (f"Each desktop stops itself after {escape(model.idle_text)} with nobody "
+                "connected.")
+        content = (
+            f"{heading}<p class=\"note\">{len(model.desktops)} desktops. {each}</p>"
+            + "".join(rows)
+        )
+    content += _viewer_line(model.viewer)
     return _document(model.title, body_attributes, content, nonce)
 
 

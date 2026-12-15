@@ -49,8 +49,12 @@ class EventLog:
                 self._warned = True
                 print(f"dcv-start-page: cannot write event log: {error}", file=sys.stderr)
 
-    def last_event(self, event: str, tail_bytes: int = TAIL_BYTES) -> dict | None:
-        """Return the most recent event of this type within the last tail_bytes of the log."""
+    def last_event(self, event: str, tail_bytes: int = TAIL_BYTES,
+                   **match: object) -> dict | None:
+        """Return the most recent event of this type within the last tail_bytes of the log.
+
+        Keyword arguments narrow it to records whose fields hold those values.
+        """
         try:
             with open(self.path, "rb") as handle:
                 handle.seek(0, os.SEEK_END)
@@ -70,7 +74,9 @@ class EventLog:
                 record = json.loads(raw_line)
             except ValueError:
                 continue
-            if isinstance(record, dict) and record.get("event") == event:
+            if not isinstance(record, dict) or record.get("event") != event:
+                continue
+            if all(record.get(key) == value for key, value in match.items()):
                 return record
         return None
 
