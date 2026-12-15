@@ -4,7 +4,15 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
-## [1.1.0] - unreleased
+## [1.1.1] - unreleased
+
+### Fixed
+
+- The Ansible role's verify step failed every tailnet-mode install of 1.1.0: "Report the
+  state" read `state`, `ready` and `message` from the top of `/api/status`, which 1.1.0
+  moved into the `desktops` list. It now prints one line per desktop.
+
+## [1.1.0] - 2026-12-15
 
 ### Added
 

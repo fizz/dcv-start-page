@@ -49,7 +49,11 @@
   ansible.builtin.debug:
     msg: >-
       {{ dcv_start_page_check_url }}:
-      {% if dcv_start_page_mode == 'tailnet' %}state={{ dcv_start_page_state.json.state }}
-      ready={{ dcv_start_page_state.json.ready }} ({{ dcv_start_page_state.json.message }})
-      {%- else %}page answers; state endpoint requires a session (401 JSON as expected)
+      {%- if dcv_start_page_mode == 'tailnet' %}
+      {%- for desktop in dcv_start_page_state.json.desktops | default([]) %}
+      {{ desktop.name }} ({{ desktop.instance_id }}): state={{ desktop.state }}
+      ready={{ desktop.ready }} ({{ desktop.message }});
+      {%- else %} no tagged desktops
+      {%- endfor %}
+      {%- else %} page answers; state endpoint requires a session (401 JSON as expected)
       {%- endif %}
