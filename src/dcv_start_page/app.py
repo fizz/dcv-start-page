@@ -32,12 +32,27 @@ from dcv_start_page.pages import (
     page_state,
     render_login_page,
     render_message_page,
+    render_signed_in_page,
     render_status_page,
 )
 from dcv_start_page.readiness import Readiness, ReadinessChecker
+from dcv_start_page.saml import (
+    ACS_PATH,
+    METADATA_PATH,
+    REQUEST_COOKIE_NAME,
+    SamlError,
+    SamlProvider,
+    SamlSession,
+    SamlSessionCodec,
+    clear_request_cookie_header,
+    request_cookie_header,
+)
 from dcv_start_page.tailnet import MeshClient
 
 MAX_BODY_BYTES = 8192
+# A SAML Response with a certificate and attributes is larger than any other form.
+MAX_SAML_BODY_BYTES = 256 * 1024
+SESSION_MODES = ("password", "saml")
 BASE_CSP = "default-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
 
 
@@ -86,7 +101,7 @@ class Caller:
     label: str = ""
     display_name: str = ""
     source: str = ""
-    session: Session | None = None
+    session: Session | SamlSession | None = None
 
 
 @dataclass
@@ -94,6 +109,13 @@ class PasswordAuth:
     password: SecretSource
     codec: SessionCodec
     limiter: RateLimiter
+
+
+@dataclass
+class SamlAuth:
+    provider: SamlProvider
+    codec: SamlSessionCodec
+    allowed_users: frozenset[str] = frozenset()
 
 
 class App:
@@ -106,17 +128,21 @@ class App:
         mesh: MeshClient | None = None,
         password_auth: PasswordAuth | None = None,
         clock: Callable[[], float] = time.time,
+        saml_auth: SamlAuth | None = None,
     ) -> None:
         if config.mode == "tailnet" and mesh is None:
             raise ValueError("tailnet mode needs a mesh client")
         if config.mode == "password" and password_auth is None:
             raise ValueError("password mode needs password auth")
+        if config.mode == "saml" and saml_auth is None:
+            raise ValueError("saml mode needs saml auth")
         self.config = config
         self.desktop = desktop
         self.readiness = readiness
         self.events = events
         self.mesh = mesh
         self.password_auth = password_auth
+        self.saml_auth = saml_auth
         self.clock = clock
         self.error_throttle = Throttle(60.0)
 
@@ -126,8 +152,22 @@ class App:
     def password_mode(self) -> bool:
         return self.config.mode == "password"
 
+    @property
+    def saml_mode(self) -> bool:
+        return self.config.mode == "saml"
+
+    @property
+    def session_mode(self) -> bool:
+        """Password and SAML modes: a signed session cookie identifies the caller."""
+        return self.config.mode in SESSION_MODES
+
+    def body_limit(self, path: str) -> int:
+        if self.saml_mode and path.split("?", 1)[0] == ACS_PATH:
+            return MAX_SAML_BODY_BYTES
+        return MAX_BODY_BYTES
+
     def _source(self, request: Request) -> str:
-        if self.password_mode:
+        if self.session_mode:
             return client_address(request.peer, request.headers, self.config.trusted_proxy)
         return request.peer
 
@@ -154,13 +194,22 @@ class App:
         return self._html(status, render_message_page(self.config.title, heading, message, nonce),
                           nonce=nonce)
 
-    def _session(self, request: Request) -> Session | None:
+    def _session(self, request: Request) -> Session | SamlSession | None:
+        cookie = read_cookie(request.headers.get("Cookie"))
+        if self.saml_auth is not None:
+            return self.saml_auth.codec.verify(cookie)
         if self.password_auth is None:
             return None
-        return self.password_auth.codec.verify(read_cookie(request.headers.get("Cookie")))
+        return self.password_auth.codec.verify(cookie)
 
     def identify(self, request: Request) -> Caller:
         source = self._source(request)
+        if self.saml_mode:
+            session = self._session(request)
+            if not isinstance(session, SamlSession):
+                return Caller(False, source=source)
+            return Caller(True, identity=session.identity, label=session.user,
+                          display_name=session.display_name, source=source, session=session)
         if self.password_mode:
             session = self._session(request)
             if session is None:
@@ -274,6 +323,15 @@ class App:
     def _dispatch(self, request: Request) -> Response:
         path = request.path.split("?", 1)[0]
         method = request.method.upper()
+        if self.saml_mode:
+            if path == "/login" and method == "GET":
+                return self.saml_login(request)
+            if path == ACS_PATH and method == "POST":
+                return self.saml_acs(request)
+            if path == METADATA_PATH and method == "GET":
+                return self.saml_metadata(request)
+            if path == "/logout" and method == "POST":
+                return self.logout(request)
         if self.password_mode:
             if path == "/login" and method == "GET":
                 return self.login_form(request)
@@ -295,7 +353,7 @@ class App:
 
     def status_page(self, request: Request) -> Response:
         caller = self.identify(request)
-        if self.password_mode and not caller.identified:
+        if self.session_mode and not caller.identified:
             return self._redirect("/login")
         entries, failure = self.read()
         desktops = []
@@ -335,7 +393,7 @@ class App:
                 "ready": entry.readiness.ready, "message": entry.readiness.message}
 
     def status_json(self, request: Request) -> Response:
-        if self.password_mode and self._session(request) is None:
+        if self.session_mode and self._session(request) is None:
             return self._json(401, {"error": "sign-in required"})
         entries, failure = self.read()
         if not entries:
@@ -355,7 +413,7 @@ class App:
         return self._json(200, document)
 
     def connection_file(self, request: Request) -> Response:
-        if self.password_mode and self._session(request) is None:
+        if self.session_mode and self._session(request) is None:
             return self._redirect("/login")
         entries, _ = self.read()
         entry = self._pick(entries, self._requested_id(request))
@@ -370,7 +428,7 @@ class App:
 
     def start(self, request: Request) -> Response:
         caller = self.identify(request)
-        if self.password_mode and not caller.identified:
+        if self.session_mode and not caller.identified:
             return self._redirect("/login")
         if not origin_allowed(request.headers, self._expected_origin(request)):
             self.events.write("refused", reason="origin", identity=caller.identity,
@@ -468,4 +526,79 @@ class App:
             self.events.write("refused", reason="origin", route="logout",
                               source=self._source(request))
             return self._message(403, "Refused", "The request did not come from this page.")
+        if self.saml_mode:
+            # Going to /login would sign straight back in through the identity provider.
+            response = self._message(200, "Signed out",
+                                     "You are signed out of this page. Your identity provider "
+                                     "session is unchanged.")
+            response.headers.append(("Set-Cookie", SessionCodec.clear_cookie_header()))
+            return response
         return self._redirect("/login", [("Set-Cookie", SessionCodec.clear_cookie_header())])
+
+    # ----- saml mode ---------------------------------------------------------------------
+
+    def saml_login(self, request: Request) -> Response:
+        """SP-initiated sign-in: a new AuthnRequest, sent with the HTTP-Redirect binding."""
+        if self._session(request) is not None:
+            return self._redirect("/")
+        auth = self.saml_auth
+        assert auth is not None
+        start = auth.provider.begin()
+        return self._redirect(start.location,
+                              [("Set-Cookie", request_cookie_header(start.request_id))])
+
+    def saml_metadata(self, request: Request) -> Response:
+        auth = self.saml_auth
+        assert auth is not None
+        return Response(200, auth.provider.sp_metadata().encode("utf-8"),
+                        "application/samlmetadata+xml",
+                        [("Content-Disposition",
+                          "inline; filename=\"dcv-start-page-metadata.xml\"")])
+
+    def saml_acs(self, request: Request) -> Response:
+        """The identity provider's HTTP-POST Response.
+
+        No Origin check: the POST is cross-site by design. The signature, InResponseTo and
+        the request cookie take its place.
+        """
+        auth = self.saml_auth
+        assert auth is not None
+        source = self._source(request)
+        clear = ("Set-Cookie", clear_request_cookie_header())
+        if len(request.body) > MAX_SAML_BODY_BYTES:
+            return self._text(400, "Request too large.\n")
+        form = parse_qs(request.body.decode("utf-8", "replace"), max_num_fields=10)
+        saml_response = (form.get("SAMLResponse") or [""])[0]
+        request_id = read_cookie(request.headers.get("Cookie"), REQUEST_COOKIE_NAME)
+        try:
+            identity = auth.provider.consume(saml_response, request_id)
+        except SamlError as error:
+            self.events.write("signin_failed", source=source, reason=error.reason,
+                              error=error.detail[:ERROR_TEXT_LIMIT] or None)
+            response = self._message(403, "Sign-in refused",
+                                     "The sign-in could not be accepted. Open this page again "
+                                     "to sign in once more.")
+            response.headers.append(clear)
+            return response
+        if auth.allowed_users and not ({identity.user.lower(), identity.email.lower()}
+                                       & auth.allowed_users):
+            self.events.write("refused", reason="not_allowed", user=identity.user,
+                              email=identity.email or None, source=source)
+            response = self._message(403, "Refused",
+                                     "You are signed in, but this page does not let you start "
+                                     "the desktop. Ask the person who looks after it.")
+            response.headers.append(clear)
+            return response
+        display_name = identity.name or identity.email
+        cookie_value, session = auth.codec.issue(identity.user, display_name,
+                                                 identity.session_not_on_or_after)
+        self.events.write("signin_succeeded", source=source, session=session.short_id,
+                          user=identity.user, display_name=session.display_name or None)
+        # A 200 page, not a 303: a browser does not send a SameSite=Strict cookie on a
+        # redirect that a cross-site POST started, so "/" would not see the session. The
+        # page's own refresh is a same-site navigation.
+        nonce = secrets.token_urlsafe(16)
+        max_age = max(1, session.expires - int(self.clock()))
+        return self._html(200, render_signed_in_page(self.config.title, nonce),
+                          [("Set-Cookie", auth.codec.set_cookie_header(cookie_value, max_age)),
+                           clear], nonce=nonce)

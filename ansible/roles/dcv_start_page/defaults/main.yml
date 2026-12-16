@@ -1,7 +1,7 @@
 ---
 # Every value that names a site is empty here. Set them in your inventory or playbook.
 
-# Identity mode: tailnet or password.
+# Identity mode: tailnet, password or saml.
 dcv_start_page_mode: tailnet
 
 # Target instance: a tag (preferred) or a fixed instance id (fallback).
@@ -21,7 +21,7 @@ dcv_start_page_dcv_web_path: /
 dcv_start_page_dcv_check: true
 dcv_start_page_dcv_check_timeout: 3
 
-# Listener. Empty bind: the host's own mesh IPv4 (tailnet) or 0.0.0.0 (password).
+# Listener. Empty bind: the host's own mesh IPv4 (tailnet) or 0.0.0.0 (password, saml).
 dcv_start_page_bind: ""
 dcv_start_page_port: 443
 
@@ -34,6 +34,7 @@ dcv_start_page_allow_plain_http: false
 dcv_start_page_tailscale_bin: /usr/bin/tailscale
 
 # Password mode. The password itself lives only in SSM Parameter Store.
+# The signing key, refresh, session, public origin and proxy settings apply to saml too.
 dcv_start_page_password_param: ""
 dcv_start_page_signing_key_param: ""
 dcv_start_page_secret_refresh_seconds: 300
@@ -43,6 +44,16 @@ dcv_start_page_rate_limit_window: 900
 dcv_start_page_rate_limit_global: 50
 dcv_start_page_public_origin: ""
 dcv_start_page_trusted_proxy: ""
+
+# SAML mode (IAM Identity Center or another SAML 2.0 identity provider). Give the
+# metadata URL, or a metadata file on the control node that the role copies to the host.
+dcv_start_page_saml_idp_metadata_url: ""
+dcv_start_page_saml_idp_metadata_src: ""
+# Optional comma list of users (NameID or e-mail). Identity Center assignment is the
+# main control.
+dcv_start_page_saml_allowed_users: ""
+# The xmlsec1 program (OS package xmlsec1; on EL also xmlsec1-openssl).
+dcv_start_page_saml_xmlsec_binary: /usr/bin/xmlsec1
 
 # DNS publishing (off while dcv_start_page_dns_zone_id is empty).
 dcv_start_page_dns_zone_id: ""
@@ -65,7 +76,7 @@ dcv_start_page_log_dir: /var/log/dcv-start-page
 # OS packages). The role creates the virtual environment with it and downloads nothing.
 dcv_start_page_python: /usr/bin/python3
 # Version installed from the wheelhouse. Keep equal to the version in pyproject.toml.
-dcv_start_page_version: "1.1.1"
+dcv_start_page_version: "1.2.0"
 
 # Wheelhouse: this package's wheel plus every runtime dependency, one subdirectory per
 # CPU architecture (<wheelhouse_dir>/<arch>/). The host installs only from it, with

@@ -6,6 +6,7 @@ import argparse
 import ipaddress
 import os
 import re
+import shutil
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from urllib.parse import urlsplit
@@ -13,7 +14,8 @@ from urllib.parse import urlsplit
 from dcv_start_page import __version__
 
 ENV_PREFIX = "DCVSP_"
-MODES = ("tailnet", "password")
+MODES = ("tailnet", "password", "saml")
+SESSION_MODES = ("password", "saml")
 INSTANCE_ID_PATTERN = re.compile(r"^i-[0-9a-f]{8,17}$")
 HOSTNAME_PATTERN = re.compile(
     r"^(?=.{1,253}$)([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$"
@@ -77,7 +79,8 @@ OPTIONS: tuple[Option, ...] = (
     # Listener
     Option("bind", "str", None,
            "Listen address. Tailnet mode: the host's own mesh IPv4 when not set; wildcard "
-           "addresses are refused. Password mode: 0.0.0.0 when not set.", "listener", "ADDR"),
+           "addresses are refused. Password and SAML modes: 0.0.0.0 when not set.",
+           "listener", "ADDR"),
     Option("port", "int", 443, "Listen port.", "listener", "PORT"),
     Option("tls_cert", "str", None, "Path to the TLS certificate chain (PEM).",
            "listener", "PATH"),
@@ -85,21 +88,22 @@ OPTIONS: tuple[Option, ...] = (
     Option("allow_plain_http", "bool", False,
            "Tailnet mode only: allow plain HTTP when no certificate is given.", "listener"),
     # Identity
-    Option("mode", "str", "tailnet", "Identity mode: tailnet or password.", "identity", "MODE"),
+    Option("mode", "str", "tailnet", "Identity mode: tailnet, password or saml.", "identity",
+           "MODE"),
     Option("tailscale_bin", "str", "tailscale", "Path to the mesh client binary.",
            "identity", "PATH"),
     Option("password_param", "str", None,
            "Password mode: SSM SecureString parameter that holds the password.",
            "identity", "NAME"),
     Option("signing_key_param", "str", None,
-           "Password mode: optional SSM SecureString with the cookie signing key "
+           "Password and SAML modes: optional SSM SecureString with the cookie signing key "
            "(32 bytes or more). A random key is made at start when not set.",
            "identity", "NAME"),
     Option("secret_refresh_seconds", "float", 300.0,
-           "Password mode: seconds between re-reads of the SSM parameters.",
+           "Password and SAML modes: seconds between re-reads of the SSM parameters.",
            "identity", "SECONDS"),
-    Option("session_hours", "float", 12.0, "Password mode: session lifetime in hours.",
-           "identity", "HOURS"),
+    Option("session_hours", "float", 12.0,
+           "Password and SAML modes: session lifetime in hours.", "identity", "HOURS"),
     Option("rate_limit_failures", "int", 5,
            "Password mode: failed sign-ins allowed per source address in one window.",
            "identity", "N"),
@@ -110,11 +114,24 @@ OPTIONS: tuple[Option, ...] = (
            "identity", "N"),
     Option("public_origin", "str", None,
            "Public origin of the page, for example https://desktop.example.com. Required in "
-           "password mode. Tailnet mode: when not set, the Host header is the origin.",
+           "password and SAML modes; in SAML mode it gives the entity id and the ACS URL. "
+           "Tailnet mode: when not set, the Host header is the origin.",
            "identity", "URL"),
     Option("trusted_proxy", "str", None,
-           "Password mode: address of a trusted reverse proxy. Its X-Forwarded-For header "
+           "Password and SAML modes: address of a trusted reverse proxy. Its "
+           "X-Forwarded-For header "
            "then gives the source address.", "identity", "ADDR"),
+    Option("saml_idp_metadata_url", "str", None,
+           "SAML mode: https URL of the identity provider's SAML metadata, read at start.",
+           "identity", "URL"),
+    Option("saml_idp_metadata_file", "str", None,
+           "SAML mode: file with the identity provider's SAML metadata (instead of the URL).",
+           "identity", "PATH"),
+    Option("saml_allowed_users", "str", None,
+           "SAML mode: optional comma list of users (NameID or e-mail) allowed to sign in. "
+           "The identity provider's assignment is the main control.", "identity", "LIST"),
+    Option("saml_xmlsec_binary", "str", "xmlsec1",
+           "SAML mode: the xmlsec1 program that checks XML signatures.", "identity", "PATH"),
     # DNS publishing
     Option("dns_zone_id", "str", None,
            "Route 53 hosted zone id. Setting it turns on DNS publishing of the desktop's "
@@ -164,6 +181,15 @@ examples:
       --tls-cert /etc/dcv-start-page/tls/fullchain.pem \\
       --tls-key /etc/dcv-start-page/tls/privkey.pem
 
+  SAML mode (public HTTPS, sign-in through IAM Identity Center or another SAML 2.0 IdP):
+    dcv-start-page --mode saml --region us-east-1 \\
+      --tag-key <tag-key> --tag-value <tag-value> \\
+      --dcv-host desktop.example.com \\
+      --bind 0.0.0.0 --public-origin https://start.example.com \\
+      --saml-idp-metadata-url <metadata-url> \\
+      --tls-cert /etc/dcv-start-page/tls/fullchain.pem \\
+      --tls-key /etc/dcv-start-page/tls/privkey.pem
+
 Every option can also be set with the environment variable shown. Flags win.
 Boolean variables take 1/true/yes/on or 0/false/no/off.
 """
@@ -208,6 +234,10 @@ class Config:
     idle_text: str
     check_config: bool = False
     dcv_host_tag: str = "DcvHost"
+    saml_idp_metadata_url: str | None = None
+    saml_idp_metadata_file: str | None = None
+    saml_allowed_users: str | None = None
+    saml_xmlsec_binary: str = "xmlsec1"
 
     @property
     def tls_enabled(self) -> bool:
@@ -367,6 +397,31 @@ def _check_file(label: str, path: str | None, problems: list[str]) -> None:
         problems.append(f"{label}: file not readable: {path}")
 
 
+def _validate_saml(config: Config) -> list[str]:
+    problems: list[str] = []
+    url = config.saml_idp_metadata_url
+    path = config.saml_idp_metadata_file
+    if bool(url) == bool(path):
+        problems.append("saml mode needs exactly one of --saml-idp-metadata-url and "
+                        "--saml-idp-metadata-file")
+    if url:
+        parts = urlsplit(url)
+        if parts.scheme != "https" or not parts.hostname:
+            problems.append(f"--saml-idp-metadata-url must be an https URL: {url!r}")
+    _check_file("--saml-idp-metadata-file", path, problems)
+    if config.saml_allowed_users is not None:
+        for user in config.saml_allowed_users.split(","):
+            user = user.strip()
+            if user and (len(user) > 256 or any(character.isspace() for character in user)):
+                problems.append(f"--saml-allowed-users has a value that is not a user: {user!r}")
+    if not config.saml_xmlsec_binary:
+        problems.append("--saml-xmlsec-binary is required in saml mode")
+    elif shutil.which(config.saml_xmlsec_binary) is None:
+        problems.append(f"--saml-xmlsec-binary not found: {config.saml_xmlsec_binary!r} "
+                        "(install the xmlsec1 package)")
+    return problems
+
+
 def validate(config: Config) -> list[str]:
     problems: list[str] = []
 
@@ -427,31 +482,35 @@ def validate(config: Config) -> list[str]:
             )
         if not config.tailscale_bin:
             problems.append("--tailscale-bin is required in tailnet mode")
-    if config.mode == "password":
+    if config.mode in SESSION_MODES:
+        mode = config.mode
         if not config.tls_enabled:
-            problems.append("password mode requires TLS: give --tls-cert and --tls-key")
+            problems.append(f"{mode} mode requires TLS: give --tls-cert and --tls-key")
         if config.allow_plain_http:
-            problems.append("--allow-plain-http is not allowed in password mode")
-        if not config.password_param:
-            problems.append("password mode requires --password-param")
+            problems.append(f"--allow-plain-http is not allowed in {mode} mode")
         if not config.public_origin:
-            problems.append("password mode requires --public-origin")
+            problems.append(f"{mode} mode requires --public-origin")
         if config.session_hours <= 0:
             problems.append("--session-hours must be more than 0")
         if config.secret_refresh_seconds <= 0:
             problems.append("--secret-refresh-seconds must be more than 0")
+        if config.trusted_proxy is not None and not _is_ip(config.trusted_proxy):
+            problems.append(f"--trusted-proxy must be an IP address: {config.trusted_proxy!r}")
+    if config.mode == "password":
+        if not config.password_param:
+            problems.append("password mode requires --password-param")
         if config.rate_limit_failures < 1 or config.rate_limit_global < 1:
             problems.append("--rate-limit-failures and --rate-limit-global must be 1 or more")
         if config.rate_limit_window <= 0:
             problems.append("--rate-limit-window must be more than 0")
-        if config.trusted_proxy is not None and not _is_ip(config.trusted_proxy):
-            problems.append(f"--trusted-proxy must be an IP address: {config.trusted_proxy!r}")
+    if config.mode == "saml":
+        problems.extend(_validate_saml(config))
     if config.public_origin is not None:
         origin = normalise_origin(config.public_origin)
         if origin is None:
             problems.append(f"--public-origin is not an origin: {config.public_origin!r}")
-        elif config.mode == "password" and not origin.startswith("https://"):
-            problems.append("--public-origin must use https in password mode")
+        elif config.mode in SESSION_MODES and not origin.startswith("https://"):
+            problems.append(f"--public-origin must use https in {config.mode} mode")
 
     # DNS
     if config.dns_zone_id or config.dns_node_name or config.dns_profile:

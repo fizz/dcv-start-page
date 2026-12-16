@@ -4,12 +4,15 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "dcv-start-page"
-version = "1.1.1"
+version = "1.2.0"
 description = "Self-service start page for an idle-stopped Amazon DCV desktop on EC2"
 readme = "README.md"
 license = { text = "MIT" }
 requires-python = ">=3.11"
-dependencies = ["boto3>=1.28"]
+dependencies = [
+    "boto3>=1.28",
+    "pysaml2>=7.5",
+]
 classifiers = [
     "License :: OSI Approved :: MIT License",
     "Programming Language :: Python :: 3",

@@ -24,7 +24,8 @@
 
 - name: Check that the page answers 200
   ansible.builtin.uri:
-    url: "{{ dcv_start_page_check_url }}/"
+    # SAML mode: / leads to the identity provider, so ask for the page's own SP metadata.
+    url: "{{ dcv_start_page_check_url }}{{ '/saml/metadata' if dcv_start_page_mode == 'saml' else '/' }}"
     validate_certs: false  # the request goes to an address, not to the certificate's name
     follow_redirects: safe  # password mode: / redirects to /login
     status_code: 200
@@ -38,7 +39,7 @@
     url: "{{ dcv_start_page_check_url }}/api/status"
     validate_certs: false
     return_content: true
-    # Password mode: the endpoint needs a session and answers 401 with JSON.
+    # Password and SAML modes: the endpoint needs a session and answers 401 with JSON.
     status_code: "{{ [200] if dcv_start_page_mode == 'tailnet' else [401] }}"
   register: dcv_start_page_state
   retries: "{{ dcv_start_page_verify_retries }}"

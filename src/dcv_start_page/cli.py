@@ -29,6 +29,55 @@ def _aws_config():
     )
 
 
+def _signing_key(config: Config, ssm_client, events: EventLog):
+    """The cookie signing key: from SSM when --signing-key-param is set, else random."""
+    from dcv_start_page.auth import SecretError, SecretSource
+
+    if config.signing_key_param:
+        key_source = SecretSource(ssm_client, config.signing_key_param, events,
+                                  config.secret_refresh_seconds)
+        try:
+            key_source.load()
+        except SecretError as error:
+            raise RuntimeError(str(error)) from error
+        if len(key_source.get().encode("utf-8")) < 32:
+            raise RuntimeError(f"{config.signing_key_param} must hold 32 bytes or more")
+
+        def signing_key() -> bytes:
+            return key_source.get().encode("utf-8")
+
+        return signing_key
+    random_key = secrets.token_bytes(32)
+
+    def random_signing_key() -> bytes:
+        return random_key
+
+    return random_signing_key
+
+
+def build_saml_auth(config: Config, signing_key):
+    """Read the IdP metadata and build the SAML provider. Raises RuntimeError."""
+    from dcv_start_page.app import SamlAuth
+    from dcv_start_page.saml import (
+        SamlError,
+        SamlProvider,
+        SamlSessionCodec,
+        parse_allowed_users,
+        read_idp_metadata,
+    )
+
+    try:
+        metadata = read_idp_metadata(url=config.saml_idp_metadata_url,
+                                     path=config.saml_idp_metadata_file)
+        provider = SamlProvider(config.public_origin, metadata, config.saml_xmlsec_binary)
+    except SamlError as error:
+        raise RuntimeError(f"SAML: {error}") from error
+    allowed = parse_allowed_users(config.saml_allowed_users)
+    binding = provider.entity_id + "\n" + ",".join(sorted(allowed))
+    codec = SamlSessionCodec(signing_key, binding, config.session_hours * 3600)
+    return SamlAuth(provider, codec, allowed)
+
+
 def build_app(config: Config, events: EventLog):
     """Create the AWS clients and components. Raises RuntimeError on a startup refusal."""
     import boto3
@@ -77,30 +126,20 @@ def build_app(config: Config, events: EventLog):
             password.load()
         except SecretError as error:
             raise RuntimeError(str(error)) from error
-        if config.signing_key_param:
-            key_source = SecretSource(ssm_client, config.signing_key_param, events,
-                                      config.secret_refresh_seconds)
-            try:
-                key_source.load()
-            except SecretError as error:
-                raise RuntimeError(str(error)) from error
-            if len(key_source.get().encode("utf-8")) < 32:
-                raise RuntimeError(f"{config.signing_key_param} must hold 32 bytes or more")
-
-            def signing_key() -> bytes:
-                return key_source.get().encode("utf-8")
-        else:
-            random_key = secrets.token_bytes(32)
-
-            def signing_key() -> bytes:
-                return random_key
-
+        signing_key = _signing_key(config, ssm_client, events)
         codec = SessionCodec(password.get, signing_key, config.session_hours * 3600)
         limiter = RateLimiter(config.rate_limit_failures, config.rate_limit_window,
                               config.rate_limit_global)
         password_auth = PasswordAuth(password, codec, limiter)
 
-    return App(config, desktop, readiness, events, mesh=mesh, password_auth=password_auth)
+    saml_auth = None
+    if config.mode == "saml":
+        ssm_client = (session.client("ssm", config=_aws_config())
+                      if config.signing_key_param else None)
+        saml_auth = build_saml_auth(config, _signing_key(config, ssm_client, events))
+
+    return App(config, desktop, readiness, events, mesh=mesh, password_auth=password_auth,
+               saml_auth=saml_auth)
 
 
 def resolve_bind_address(config: Config) -> str:
@@ -113,7 +152,7 @@ def resolve_bind_address(config: Config) -> str:
             return MeshClient(config.tailscale_bin).self_ipv4()
         except MeshError as error:
             raise RuntimeError(f"cannot find this host's mesh address: {error}") from error
-    return "0.0.0.0"  # noqa: S104 - password mode only; the operator can set --bind
+    return "0.0.0.0"  # noqa: S104 - password and SAML modes; the operator can set --bind
 
 
 def main(argv: Sequence[str] | None = None) -> int:

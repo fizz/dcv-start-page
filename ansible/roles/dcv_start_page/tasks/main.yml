@@ -2,25 +2,30 @@
 - name: Check the required variables
   ansible.builtin.assert:
     that:
-      - dcv_start_page_mode in ['tailnet', 'password']
+      - dcv_start_page_mode in ['tailnet', 'password', 'saml']
       - dcv_start_page_region | length > 0
       - dcv_start_page_dcv_host | length > 0
       - (dcv_start_page_tag_key | length > 0 and dcv_start_page_tag_value | length > 0)
         or dcv_start_page_instance_id | length > 0
       - dcv_start_page_mode != 'password' or dcv_start_page_password_param | length > 0
-      - dcv_start_page_mode != 'password' or dcv_start_page_public_origin | length > 0
+      - dcv_start_page_mode == 'tailnet' or dcv_start_page_public_origin | length > 0
+      - dcv_start_page_mode != 'saml'
+        or (dcv_start_page_saml_idp_metadata_url | length > 0)
+           != (dcv_start_page_saml_idp_metadata_src | length > 0)
       - dcv_start_page_dns_zone_id | length == 0
         or (dcv_start_page_dns_role_arn | length > 0 and dcv_start_page_dns_node_name | length > 0)
     fail_msg: >-
       Set dcv_start_page_region, dcv_start_page_dcv_host and a target (tag key and value,
       or instance id). Password mode also needs dcv_start_page_password_param and
-      dcv_start_page_public_origin. DNS publishing needs dcv_start_page_dns_role_arn and
+      dcv_start_page_public_origin. SAML mode needs dcv_start_page_public_origin and
+      exactly one of dcv_start_page_saml_idp_metadata_url and
+      dcv_start_page_saml_idp_metadata_src. DNS publishing needs dcv_start_page_dns_role_arn and
       dcv_start_page_dns_node_name.
 
 - name: Decide whether TLS is used
   ansible.builtin.set_fact:
     dcv_start_page_tls: >-
-      {{ dcv_start_page_mode == 'password' or not (dcv_start_page_allow_plain_http | bool) }}
+      {{ dcv_start_page_mode != 'tailnet' or not (dcv_start_page_allow_plain_http | bool) }}
 
 - name: Check that the TLS files exist on the control node
   delegate_to: localhost
@@ -119,6 +124,18 @@
     mode: "0640"
   no_log: true
   when: dcv_start_page_tls | bool
+  notify: Restart dcv-start-page
+
+- name: Install the SAML identity provider metadata
+  ansible.builtin.copy:
+    src: "{{ dcv_start_page_saml_idp_metadata_src }}"
+    dest: "{{ dcv_start_page_config_dir }}/saml-idp-metadata.xml"
+    owner: root
+    group: "{{ dcv_start_page_user }}"
+    mode: "0640"
+  when:
+    - dcv_start_page_mode == 'saml'
+    - dcv_start_page_saml_idp_metadata_src | length > 0
   notify: Restart dcv-start-page
 
 - name: Install the AWS config file with the DNS publisher profile

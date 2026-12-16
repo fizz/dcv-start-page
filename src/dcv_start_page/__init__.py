@@ -1,3 +1,3 @@
 """Self-service start page for an idle-stopped Amazon DCV desktop on EC2."""
 
-__version__ = "1.1.1"
+__version__ = "1.2.0"

@@ -22,6 +22,13 @@
 #       dcv_start_page_password_param: /dcv-start-page/password
 #       dcv_start_page_signing_key_param: /dcv-start-page/signing-key
 #
+# SAML mode (IAM Identity Center) instead. The host needs the xmlsec1 OS package:
+#       dcv_start_page_mode: saml
+#       dcv_start_page_bind: 0.0.0.0
+#       dcv_start_page_public_origin: https://start.example.com
+#       dcv_start_page_saml_idp_metadata_src: files/start.example.com/idp-metadata.xml
+#       dcv_start_page_signing_key_param: /dcv-start-page/signing-key
+#
 # DNS publishing of the desktop's mesh address (off by default):
 #       dcv_start_page_dns_zone_id: <zone-id>
 #       dcv_start_page_dns_role_arn: arn:aws:iam::<account-id>:role/dcv-start-page-dns-publisher

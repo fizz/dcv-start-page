@@ -4,6 +4,35 @@ All notable changes to this project are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and the project uses
 [Semantic Versioning](https://semver.org/).
 
+## [1.2.0] - 2026-12-16
+
+### Added
+
+- SAML identity mode (`--mode saml`): users sign in through a SAML 2.0 identity provider,
+  written for AWS IAM Identity Center as a customer managed SAML 2.0 application.
+  SP-initiated sign-in with the HTTP-Redirect binding; the response arrives with the
+  HTTP-POST binding at `POST /saml/acs`. The page checks the signature against the
+  certificate in the identity provider metadata, the audience, the destination and
+  recipient, the time limits with 60 seconds of skew, `InResponseTo` against a request
+  this browser started, and assertion replay. A good response sets the signed
+  `__Host-dcvsp` session cookie with the user's NameID and display name.
+- `GET /saml/metadata`: the page's SP metadata, for upload to the identity provider.
+- Options `--saml-idp-metadata-url`, `--saml-idp-metadata-file`, `--saml-allowed-users` and
+  `--saml-xmlsec-binary`. `--public-origin`, `--session-hours`, `--signing-key-param`,
+  `--secret-refresh-seconds` and `--trusted-proxy` also apply in SAML mode.
+- A start in SAML mode is recorded as `saml user <NameID>`.
+- Ansible role: `saml` mode, with `dcv_start_page_saml_idp_metadata_url`,
+  `dcv_start_page_saml_idp_metadata_src`, `dcv_start_page_saml_allowed_users` and
+  `dcv_start_page_saml_xmlsec_binary`. In SAML mode the verify step checks
+  `/saml/metadata`.
+
+### Changed
+
+- New runtime dependency: pysaml2 (pure-Python wheels). SAML mode also needs the `xmlsec1`
+  OS package on the host; the other modes do not.
+- The listener accepts a request body of up to 256 KiB on `POST /saml/acs` in SAML mode.
+  Every other route keeps the 8 KiB limit.
+
 ## [1.1.1] - unreleased
 
 ### Fixed

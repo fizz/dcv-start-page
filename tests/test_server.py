@@ -164,3 +164,76 @@ def test_malformed_request_gets_a_no_store_reply(tmp_path):
     finally:
         server.shutdown()
         server.server_close()
+
+
+@pytest.mark.skipif(shutil.which("xmlsec1") is None, reason="xmlsec1 is not installed")
+def test_saml_acs_accepts_a_large_body_and_other_routes_do_not(tmp_path):
+    harness = build_harness(tmp_path, mode="saml")
+    server = serve(harness.app)
+    try:
+        port = server.server_address[1]
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        body = b"SAMLResponse=" + b"A" * 40000
+        connection.request("POST", "/saml/acs", body=body,
+                           headers={"Content-Type": "application/x-www-form-urlencoded"})
+        response = connection.getresponse()
+        response.read()
+        assert response.status == 403  # read and refused by the app, not by the listener
+        connection = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        connection.request("POST", "/logout", body=b"x" * 40000)
+        assert connection.getresponse().status == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+
+
+@pytest.mark.skipif(shutil.which("xmlsec1") is None, reason="xmlsec1 is not installed")
+def test_saml_mode_refuses_to_start_with_bad_metadata(tmp_path, capsys, monkeypatch,
+                                                      self_signed):
+    import boto3
+
+    class FakeSession:
+        def __init__(self, **kwargs):
+            pass
+
+        def client(self, name, **kwargs):
+            return object()
+
+    monkeypatch.setattr(boto3.session, "Session", FakeSession)
+    metadata = tmp_path / "idp.xml"
+    metadata.write_text("<not-metadata/>")
+    cert, key = self_signed
+    code = cli.main(["--mode", "saml", "--region", "us-east-1", "--tag-key", "k",
+                     "--tag-value", "v", "--dcv-host", "desktop.example.com",
+                     "--bind", "127.0.0.1", "--port", "1",
+                     "--public-origin", "https://start.example.com",
+                     "--saml-idp-metadata-file", str(metadata),
+                     "--tls-cert", cert, "--tls-key", key,
+                     "--event-log", str(tmp_path / "e.jsonl")])
+    assert code == 1
+    assert "refusing to start: SAML: metadata_invalid" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(shutil.which("xmlsec1") is None, reason="xmlsec1 is not installed")
+def test_build_app_in_saml_mode(tmp_path, monkeypatch):
+    import boto3
+    from conftest import base_config
+    from saml_idp import FakeIdp
+
+    from dcv_start_page.events import EventLog
+
+    class FakeSession:
+        def __init__(self, **kwargs):
+            pass
+
+        def client(self, name, **kwargs):
+            return object()
+
+    monkeypatch.setattr(boto3.session, "Session", FakeSession)
+    metadata = tmp_path / "idp.xml"
+    metadata.write_text(FakeIdp.create(tmp_path / "idp").metadata())
+    config = base_config(tmp_path, mode="saml", public_origin="https://start.example.com",
+                         saml_idp_metadata_file=str(metadata), saml_allowed_users="Rod")
+    app = cli.build_app(config, EventLog(config.event_log))
+    assert app.saml_auth.provider.acs_url == "https://start.example.com/saml/acs"
+    assert app.saml_auth.allowed_users == {"rod"}
