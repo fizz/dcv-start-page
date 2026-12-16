@@ -43,7 +43,7 @@ def test_every_help_flag_prints_usage_and_exits_0(flag, capsys):
         assert option.flag in output, option.flag
         assert option.env in output, option.env
     assert "default: console" in output and "default: 443" in output
-    assert "Tailnet mode" in output and "Password mode" in output
+    assert "Tailnet mode" in output and "Password mode" in output and "SAML mode" in output
     assert "-help" in output
 
 
@@ -191,3 +191,68 @@ def test_normalise_origin():
     assert normalise_origin("https://start.example.com:8443") == "https://start.example.com:8443"
     assert normalise_origin("null") is None
     assert normalise_origin("ftp://x") is None
+
+
+def saml_args(tmp_path, tls_files, *extra):
+    cert, key = tls_files
+    metadata = tmp_path / "idp-metadata.xml"
+    metadata.write_text("<md/>")
+    return ["--mode", "saml", "--region", "us-east-1", "--tag-key", "k", "--tag-value", "v",
+            "--dcv-host", "desktop.example.com", "--public-origin", "https://start.example.com",
+            "--saml-idp-metadata-file", str(metadata), "--tls-cert", cert, "--tls-key", key,
+            "--event-log", str(tmp_path / "events.jsonl"), *extra]
+
+
+def test_saml_mode_valid(tmp_path, tls_files, monkeypatch):
+    monkeypatch.setattr("dcv_start_page.config.shutil.which", lambda name: "/usr/bin/xmlsec1")
+    config = load_config(saml_args(tmp_path, tls_files, "--saml-allowed-users", "rod,bob"), {})
+    assert config.mode == "saml"
+    assert config.saml_allowed_users == "rod,bob"
+    assert config.saml_xmlsec_binary == "xmlsec1"
+
+
+def test_saml_mode_from_environment(tmp_path, tls_files, monkeypatch):
+    monkeypatch.setattr("dcv_start_page.config.shutil.which", lambda name: "/usr/bin/xmlsec1")
+    cert, key = tls_files
+    environ = {
+        "DCVSP_MODE": "saml", "DCVSP_REGION": "us-east-1", "DCVSP_TAG_KEY": "k",
+        "DCVSP_TAG_VALUE": "v", "DCVSP_DCV_HOST": "desktop.example.com",
+        "DCVSP_PUBLIC_ORIGIN": "https://start.example.com",
+        "DCVSP_SAML_IDP_METADATA_URL": "https://portal.sso.us-east-1.amazonaws.com/saml/metadata/x",
+        "DCVSP_SAML_ALLOWED_USERS": "rod@example.com",
+        "DCVSP_TLS_CERT": cert, "DCVSP_TLS_KEY": key,
+        "DCVSP_EVENT_LOG": str(tmp_path / "events.jsonl"),
+    }
+    config = load_config([], environ)
+    assert config.saml_idp_metadata_url.startswith("https://portal.sso.")
+    assert config.saml_allowed_users == "rod@example.com"
+
+
+def test_saml_mode_needs_tls_origin_and_one_metadata_source(tmp_path, tls_files, monkeypatch):
+    monkeypatch.setattr("dcv_start_page.config.shutil.which", lambda name: "/usr/bin/xmlsec1")
+    argv = saml_args(tmp_path, tls_files)
+    without_tls = [item for index, item in enumerate(argv)
+                   if item not in ("--tls-cert", "--tls-key")
+                   and argv[index - 1] not in ("--tls-cert", "--tls-key")]
+    assert "saml mode requires TLS" in problems_for(without_tls)
+    assert "not allowed in saml mode" in problems_for(argv + ["--allow-plain-http"])
+    index = argv.index("--public-origin")
+    assert "saml mode requires --public-origin" in problems_for(argv[:index] + argv[index + 2:])
+    http_origin = argv[:index + 1] + ["http://start.example.com"] + argv[index + 2:]
+    assert "must use https in saml mode" in problems_for(http_origin)
+    both = argv + ["--saml-idp-metadata-url", "https://idp.example.com/md"]
+    assert "exactly one of" in problems_for(both)
+    index = argv.index("--saml-idp-metadata-file")
+    neither = argv[:index] + argv[index + 2:]
+    assert "exactly one of" in problems_for(neither)
+    insecure = neither + ["--saml-idp-metadata-url", "http://idp.example.com/md"]
+    assert "must be an https URL" in problems_for(insecure)
+    missing = neither + ["--saml-idp-metadata-file", str(tmp_path / "nope.xml")]
+    assert "file not found" in problems_for(missing)
+    assert "not a user" in problems_for(argv + ["--saml-allowed-users", "rod, bad user"])
+    assert "--password-param" not in problems_for(argv + ["--allow-plain-http"])
+
+
+def test_saml_mode_needs_xmlsec1(tmp_path, tls_files):
+    argv = saml_args(tmp_path, tls_files, "--saml-xmlsec-binary", "no-such-xmlsec1-binary")
+    assert "--saml-xmlsec-binary not found" in problems_for(argv)

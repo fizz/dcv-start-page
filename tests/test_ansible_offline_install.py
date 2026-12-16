@@ -151,3 +151,15 @@ def test_role_version_matches_the_package():
     pyproject = (ROLE_DIR.parents[2] / "pyproject.toml").read_text()
     package_version = re.search(r'^version = "([^"]+)"', pyproject, re.MULTILINE).group(1)
     assert defaults["dcv_start_page_version"] == package_version
+
+
+def test_xmlsec1_is_installed_only_in_saml_mode():
+    defaults = yaml.safe_load((ROLE_DIR / "defaults" / "main.yml").read_text())
+    assert defaults["dcv_start_page_saml_xmlsec1_packages"] == {
+        "Debian": ["xmlsec1"], "RedHat": ["xmlsec1", "xmlsec1-openssl"]}
+    package_tasks = [task for _, task, _, _ in all_tasks()
+                     if "ansible.builtin.package" in task or "package" in task]
+    assert len(package_tasks) == 1
+    task = package_tasks[0]
+    assert "dcv_start_page_saml_xmlsec1_packages" in task["ansible.builtin.package"]["name"]
+    assert "dcv_start_page_mode == 'saml'" in task["when"]

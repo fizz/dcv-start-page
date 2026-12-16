@@ -33,7 +33,7 @@ certificates, or install the idle-stop mechanism.
 
 ## Identity modes
 
-Exactly one mode is active.
+Exactly one mode is active: tailnet, password or saml.
 
 ### Tailnet mode (default)
 
@@ -71,6 +71,106 @@ Use it when there is no mesh VPN and the page is on public HTTPS.
   optional, unverified display name entered at sign-in.
 - TLS is mandatory.
 
+### SAML mode (IAM Identity Center)
+
+Use it when the page is on public HTTPS and each user should sign in as themselves, with
+the identity provider deciding who may sign in. The page is a SAML 2.0 service provider. It
+is written for AWS IAM Identity Center as a customer managed SAML 2.0 application, and it
+works with any identity provider that publishes SAML metadata.
+
+- `GET /login` makes an `AuthnRequest` and redirects the browser to the identity provider
+  (SP-initiated sign-in, HTTP-Redirect binding). It also sets `__Host-dcvsp-saml`, a
+  10-minute cookie that holds the request id and its issue time, signed with HMAC-SHA256
+  and the session signing key. The server keeps no list of pending requests, so any number
+  of `/login` calls from elsewhere cannot push out a pending sign-in. That cookie is
+  `SameSite=None`, because the identity provider returns the user with a cross-site POST.
+- `POST /saml/acs` receives the `SAMLResponse` (HTTP-POST binding). The page accepts it
+  only when all of these hold: the response or the assertion is signed with the
+  certificate in the identity provider's metadata; the audience is this page's entity id;
+  the `Destination` and the `Recipient` are this page's ACS URL; `NotBefore` and
+  `NotOnOrAfter` hold, with 60 seconds of clock skew; `InResponseTo`, on the response and
+  in every subject confirmation, names the request in this browser's signed request cookie,
+  made in the last 10 minutes; and neither that request id nor the assertion id has been
+  used before. Each request id works once.
+- The page also refuses shapes that XML signature wrapping needs: the response must hold
+  exactly one assertion, as a direct child of the `Response` (none in `Extensions`,
+  `Advice` or anywhere else), and no encrypted assertion. Every signature must use RSA or
+  ECDSA with SHA-256, SHA-384 or SHA-512, and SHA-256 or stronger digests; SHA-1 is refused
+  (`reason: weak_algorithm`).
+- After a good response the page sets the same `__Host-dcvsp` cookie as password mode,
+  signed with HMAC-SHA256 (`Secure; HttpOnly; SameSite=Strict; Path=/`). It holds the
+  user's NameID and a display name: the `name` attribute when the assertion has one, else
+  the `email` attribute. The session lasts `--session-hours`, or less when the assertion's
+  `SessionNotOnOrAfter` (the application's session duration in Identity Center) comes
+  first. The ACS answers with a short page that moves to `/` by itself, because a browser
+  does not send a `SameSite=Strict` cookie on a redirect that a cross-site POST started.
+- The signature is bound to the entity id and the allowlist, so that a change to either
+  ends every session. The signing key works as in password mode: random at start, or from
+  `--signing-key-param` so that sessions survive a restart.
+- `POST /logout` clears the page's cookie and shows a "signed out" page. It does not sign
+  the user out of Identity Center. Opening the page again signs the user in again without
+  a prompt while the Identity Center session lasts.
+- `GET /saml/metadata` returns this page's SP metadata, for the identity provider. It
+  needs no sign-in.
+- The entity id is `<public origin>/saml/metadata` and the ACS URL is
+  `<public origin>/saml/acs`, both from `--public-origin`.
+- Who can sign in is decided first by the identity provider: in Identity Center, only users
+  and groups assigned to the application get an assertion. `--saml-allowed-users` is an
+  optional second check: a comma list compared, without regard to case, with the NameID and
+  the `email` attribute. A user who is not on it gets a 403 page and a `refused` event with
+  `reason: not_allowed`.
+- A start is recorded as `saml user <NameID>`, with the display name, the source address
+  and the NameID as `node`. A sign-in is recorded as `signin_succeeded` with `user`, and a
+  refused response as `signin_failed` with a `reason` code (for example
+  `invalid_response`, `unknown_request`, `replay`, `wrong_recipient`, `weak_algorithm`)
+  and a short error, which for a library error is only its type name. The `SAMLResponse`,
+  the user's details from a refused response and the cookie values are never written. The
+  `saml2` library logger is silenced at start, because it logs whole decoded responses.
+- The identity provider metadata is read once at start, from `--saml-idp-metadata-url`
+  (https only) or `--saml-idp-metadata-file`. If it cannot be read, or it does not name
+  exactly one identity provider with an HTTP-Redirect sign-in endpoint, the service refuses
+  to start. After Identity Center changes its certificate, restart the service.
+- XML signatures are checked by pysaml2 with the `xmlsec1` program (see
+  [Requirements](#requirements)).
+- Start and sign-out POSTs need an `Origin` (or `Referer`) that matches `--public-origin`,
+  as in password mode. The ACS does not check `Origin`: the identity provider's POST is
+  cross-site by design, and the signature, `InResponseTo` and the request cookie take the
+  place of that check.
+- TLS is mandatory.
+
+#### Set up the application in IAM Identity Center
+
+1. In the IAM Identity Center console, choose **Applications**, the **Customer managed**
+   tab, then **Add application**. Choose **I have an application I want to set up**,
+   application type **SAML 2.0**, then **Next**.
+2. Enter a **Display name**, for example `Remote desktop`.
+3. Under **IAM Identity Center metadata**, copy the **IAM Identity Center SAML metadata
+   file** URL for `--saml-idp-metadata-url`, or download the file for
+   `--saml-idp-metadata-file`.
+4. Under **Application properties**, set **Application start URL** to
+   `https://start.example.com/login`. With a start URL, the AWS access portal sends the
+   user to the page, and the page starts the sign-in. Without one, the portal posts an
+   unsolicited response, which this page refuses. Leave **Relay state** empty. **Session
+   duration** caps the page's session.
+5. Under **Application metadata**, choose **Manually type your metadata values** and enter
+   **Application ACS URL** `https://start.example.com/saml/acs` and **Application SAML
+   audience** `https://start.example.com/saml/metadata`. Both values are also in the page's
+   `GET /saml/metadata`, which you can upload as the metadata file instead once the page
+   runs.
+6. Choose **Submit**.
+7. On the application's page, choose **Actions**, **Edit attribute mapping**. Map
+   **Subject** to `${user:email}` with the format `emailAddress`, so that the NameID, and
+   so the audit record, is the user's e-mail address. To record the stable Identity Center
+   user id instead, map **Subject** to `${user:subject}` with the format `persistent`.
+   Optionally add `email` mapped to `${user:email}` and `name` mapped to `${user:name}`,
+   both with the format `unspecified`. Choose **Save changes**.
+8. Choose **Assign users and groups** and assign the people who may start the desktop.
+9. Start the page in SAML mode (see the example below) and open
+   `https://start.example.com/`.
+
+The page does not sign its `AuthnRequest`, and it asks for no NameID format, so the
+identity provider uses the Subject format from step 7.
+
 ## HTTP surface
 
 | Route | Purpose |
@@ -80,6 +180,9 @@ Use it when there is no mesh VPN and the page is on public HTTPS.
 | `POST /api/start` | Start the desktop named by the form field `instance_id` (optional with one desktop); 303 to `/`, 400 malformed id, 403 unidentified or not a tagged desktop, 500 when EC2 refuses |
 | `GET /connection-file` | `.dcv` file when ready (`application/x-dcv`); `?instance_id=` is required with several desktops; 503 plain text when not ready |
 | `GET`/`POST /login`, `POST /logout` | Password mode only |
+| `GET /login`, `POST /logout` | SAML mode: start a sign-in at the identity provider; sign out of the page |
+| `POST /saml/acs` | SAML mode: the identity provider's response; 200 with a page that moves to `/`, or 403 |
+| `GET /saml/metadata` | SAML mode: this page's SP metadata (`application/samlmetadata+xml`), no sign-in |
 
 Every response carries `Cache-Control: no-store`. While the desktop is starting, stopping
 or preparing, the page polls `/api/status` every 4.5 seconds and reloads with a plain GET
@@ -88,8 +191,19 @@ the viewer-to-browser hand-off.
 
 ## Installation
 
-Python 3.11 or later; the only dependency is boto3. On a machine with access to a package
-index:
+### Requirements
+
+- Python 3.11 or later.
+- Python packages, installed with this one: boto3, and pysaml2 (SAML mode). pysaml2 and
+  its dependencies (cryptography, pyOpenSSL, xmlschema, defusedxml, requests) all have
+  wheels for `manylinux2014` `x86_64` and `aarch64`, so the offline wheelhouse below covers
+  them.
+- SAML mode only: the `xmlsec1` program, which pysaml2 runs to check XML signatures. It is
+  an OS package: `xmlsec1` on Debian and Ubuntu; `xmlsec1` and `xmlsec1-openssl` on EL 9.
+  `--saml-xmlsec-binary` names it when it is not on `PATH`. Tailnet and password modes do
+  not need it.
+
+On a machine with access to a package index:
 
 ```sh
 pip install .
@@ -104,7 +218,7 @@ wheel plus every runtime dependency (boto3 and its tree), wheels only, for the h
 platform and Python. The host installs from that directory and nothing else:
 
 ```sh
-pip install --no-index --find-links <wheelhouse> dcv-start-page==1.0.0
+pip install --no-index --find-links <wheelhouse> dcv-start-page==1.2.0
 ```
 
 A missing wheel fails the install; pip does not fall back to an index.
@@ -118,7 +232,7 @@ arch=x86_64
 SOURCE_DATE_EPOCH=315532800 uv build --wheel --out-dir dist/wheelhouse/$arch .
 uvx pip download --only-binary=:all: \
   --platform manylinux2014_$arch --python-version 3.11 --implementation cp --abi cp311 \
-  --dest dist/wheelhouse/$arch dist/wheelhouse/$arch/dcv_start_page-1.0.0-py3-none-any.whl
+  --dest dist/wheelhouse/$arch dist/wheelhouse/$arch/dcv_start_page-1.2.0-py3-none-any.whl
 ```
 
 `SOURCE_DATE_EPOCH` fixes the timestamps in the wheel, so an unchanged source gives a
@@ -147,17 +261,21 @@ exits without binding.
 | `--port` | `DCVSP_PORT` | 443 | Listen port |
 | `--tls-cert`, `--tls-key` | `DCVSP_TLS_CERT`, `DCVSP_TLS_KEY` | not set | PEM files; TLS 1.2 minimum |
 | `--allow-plain-http` | `DCVSP_ALLOW_PLAIN_HTTP` | off | Tailnet mode only |
-| `--mode` | `DCVSP_MODE` | tailnet | `tailnet` or `password` |
+| `--mode` | `DCVSP_MODE` | tailnet | `tailnet`, `password` or `saml` |
 | `--tailscale-bin` | `DCVSP_TAILSCALE_BIN` | tailscale | Mesh client binary |
 | `--password-param` | `DCVSP_PASSWORD_PARAM` | not set | SSM SecureString with the password |
-| `--signing-key-param` | `DCVSP_SIGNING_KEY_PARAM` | not set | Optional SSM SecureString signing key |
+| `--signing-key-param` | `DCVSP_SIGNING_KEY_PARAM` | not set | Optional SSM SecureString signing key (password and SAML modes) |
 | `--secret-refresh-seconds` | `DCVSP_SECRET_REFRESH_SECONDS` | 300 | SSM re-read interval |
-| `--session-hours` | `DCVSP_SESSION_HOURS` | 12 | Session lifetime |
+| `--session-hours` | `DCVSP_SESSION_HOURS` | 12 | Session lifetime (password and SAML modes) |
 | `--rate-limit-failures` | `DCVSP_RATE_LIMIT_FAILURES` | 5 | Failures per address per window |
 | `--rate-limit-window` | `DCVSP_RATE_LIMIT_WINDOW` | 900 | Window in seconds |
 | `--rate-limit-global` | `DCVSP_RATE_LIMIT_GLOBAL` | 50 | Failures from all addresses per window |
-| `--public-origin` | `DCVSP_PUBLIC_ORIGIN` | not set | e.g. `https://start.example.com`; required in password mode |
+| `--public-origin` | `DCVSP_PUBLIC_ORIGIN` | not set | e.g. `https://start.example.com`; required in password and SAML modes; gives the SAML entity id and ACS URL |
 | `--trusted-proxy` | `DCVSP_TRUSTED_PROXY` | not set | Reverse proxy whose `X-Forwarded-For` is trusted |
+| `--saml-idp-metadata-url` | `DCVSP_SAML_IDP_METADATA_URL` | not set | SAML mode: https URL of the identity provider metadata, read at start |
+| `--saml-idp-metadata-file` | `DCVSP_SAML_IDP_METADATA_FILE` | not set | SAML mode: metadata file instead of the URL; give exactly one of the two |
+| `--saml-allowed-users` | `DCVSP_SAML_ALLOWED_USERS` | not set | SAML mode: optional comma list of NameIDs or e-mail addresses allowed to sign in |
+| `--saml-xmlsec-binary` | `DCVSP_SAML_XMLSEC_BINARY` | xmlsec1 | SAML mode: the xmlsec1 program |
 | `--dns-zone-id` | `DCVSP_DNS_ZONE_ID` | not set | Turns on DNS publishing |
 | `--dns-profile` | `DCVSP_DNS_PROFILE` | not set | AWS profile that assumes the publisher role |
 | `--dns-node-name` | `DCVSP_DNS_NODE_NAME` | not set | Desktop's mesh node name |
@@ -186,6 +304,18 @@ dcv-start-page --mode password --region us-east-1 \
   --dcv-host desktop.example.com \
   --bind 0.0.0.0 --public-origin https://start.example.com \
   --password-param /dcv-start-page/password \
+  --tls-cert /etc/dcv-start-page/tls/fullchain.pem \
+  --tls-key /etc/dcv-start-page/tls/privkey.pem
+```
+
+Example, SAML mode:
+
+```sh
+dcv-start-page --mode saml --region us-east-1 \
+  --tag-key <tag-key> --tag-value <tag-value> \
+  --dcv-host desktop.example.com \
+  --bind 0.0.0.0 --public-origin https://start.example.com \
+  --saml-idp-metadata-url <IAM Identity Center SAML metadata file URL> \
   --tls-cert /etc/dcv-start-page/tls/fullchain.pem \
   --tls-key /etc/dcv-start-page/tls/privkey.pem
 ```
@@ -244,6 +374,10 @@ key policy must also let this role start an instance that uses it (`kms:CreateGr
 - Password mode adds [`password-mode-policy.json`](examples/iam/password-mode-policy.json):
   `ssm:GetParameter` on the password (and signing-key) parameter, and `kms:Decrypt` on the
   parameter key, limited by `kms:ViaService` to `ssm.<region>.amazonaws.com`.
+- SAML mode needs no AWS permission beyond the service policy. With
+  `--signing-key-param`, it needs the same SSM and KMS statements as password mode, for the
+  signing-key parameter only. Identity Center is configured in its console; the service
+  makes no Identity Center API call.
 - DNS publishing adds [`dns-assume-policy.json`](examples/iam/dns-assume-policy.json):
   `sts:AssumeRole` on one publisher role. That role
   ([trust](examples/iam/dns-publisher-role-trust.json),
@@ -311,7 +445,10 @@ It:
    and that the state endpoint returns JSON, then prints the state and readiness. A unit
    that is "active" is not proof that the service listens where it should.
 
-The role downloads and installs no OS packages. The host needs, beforehand:
+The role downloads no OS packages itself. In SAML mode only, it installs the `xmlsec1`
+packages with the host's package manager, from the repositories or mirror the host already
+uses (`dcv_start_page_saml_install_xmlsec1: false` turns that off; the role then only checks
+that `dcv_start_page_saml_xmlsec_binary` exists). The host needs, beforehand:
 
 | Distribution | Packages | `dcv_start_page_python` |
 |---|---|---|
@@ -319,6 +456,12 @@ The role downloads and installs no OS packages. The host needs, beforehand:
 | Ubuntu 24.04 | `python3`, `python3-venv` | `/usr/bin/python3` (3.12) |
 | Ubuntu 22.04 | `python3.11`, `python3.11-venv` | `/usr/bin/python3.11` (the default `python3` is 3.10) |
 | EL 9 | `python3.11` | `/usr/bin/python3.11` (the default `python3` is 3.9) |
+
+SAML mode also needs `xmlsec1` (Debian, Ubuntu) or `xmlsec1` and `xmlsec1-openssl` (EL 9)
+on the host; the role installs them as above. In SAML mode the role copies `dcv_start_page_saml_idp_metadata_src` from the
+control node when it is set (otherwise give `dcv_start_page_saml_idp_metadata_url`), and
+the verify step asks for `/saml/metadata` instead of `/`, because `/` leads to the
+identity provider.
 
 The role checks that this interpreter is at least `dcv_start_page_wheel_python_version` and
 has the `venv` and `ensurepip` modules before it creates anything.
@@ -336,7 +479,7 @@ Wheelhouse variables:
 | `dcv_start_page_wheel_python_version` | `3.11` | Target Python for `pip download`, and the minimum on the host |
 | `dcv_start_page_wheel_implementation` | `cp` | Target implementation |
 | `dcv_start_page_wheel_abi` | `cp311` (from the Python version) | Target ABI |
-| `dcv_start_page_version` | `1.0.0` | Version installed; equal to `pyproject.toml` |
+| `dcv_start_page_version` | `1.2.0` | Version installed; equal to `pyproject.toml` |
 
 Role variables mirror the configuration reference with a `dcv_start_page_` prefix; see
 [`defaults/main.yml`](ansible/roles/dcv_start_page/defaults/main.yml). None of the

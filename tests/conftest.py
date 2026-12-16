@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import dataclasses
+import time
 from pathlib import Path
 
 import pytest
 from fakes import FakeClock, FakeEC2, FakeMeshRunner, FakeSSM, make_instance
 
-from dcv_start_page.app import App, PasswordAuth, Request
+from dcv_start_page.app import App, PasswordAuth, Request, SamlAuth
 from dcv_start_page.auth import RateLimiter, SecretSource, SessionCodec
 from dcv_start_page.config import Config
 from dcv_start_page.ec2 import Desktop, InstanceResolver
@@ -50,6 +51,7 @@ class Harness:
     config: Config
     ssm: FakeSSM | None = None
     password_source: SecretSource | None = None
+    idp: object | None = None
 
     def request(self, method: str, path: str, headers: dict | None = None,
                 body: bytes = b"", peer: str = USER_ADDRESS, tls: bool = True):
@@ -67,8 +69,13 @@ def build_harness(tmp_path: Path, state: str = "stopped", ready_checks=("ok", "o
         config_overrides.setdefault("public_origin", PUBLIC_ORIGIN)
         config_overrides.setdefault("bind", "127.0.0.1")
         config_overrides.setdefault("allow_plain_http", False)
+    if mode == "saml":
+        config_overrides.setdefault("public_origin", PUBLIC_ORIGIN)
+        config_overrides.setdefault("bind", "127.0.0.1")
+        config_overrides.setdefault("allow_plain_http", False)
     config = base_config(tmp_path, mode=mode, **config_overrides)
-    clock = FakeClock()
+    # SAML assertions carry real timestamps, so the SAML harness starts at the real time.
+    clock = FakeClock(time.time()) if mode == "saml" else FakeClock()
     events = EventLog(config.event_log, clock=clock)
     ec2 = FakeEC2([make_instance(INSTANCE_ID, state, {TAG_KEY: TAG_VALUE})])
     if ready_checks is not None:
@@ -92,10 +99,29 @@ def build_harness(tmp_path: Path, state: str = "stopped", ready_checks=("ok", "o
         codec = SessionCodec(password_source.get, lambda: key, 12 * 3600, clock=clock)
         limiter = RateLimiter(5, 900.0, 50, clock=clock)
         password_auth = PasswordAuth(password_source, codec, limiter)
+    saml_auth = None
+    idp = None
+    if mode == "saml":
+        from saml_idp import FakeIdp
+
+        from dcv_start_page.saml import (
+            RequestCookieCodec,
+            SamlProvider,
+            SamlSessionCodec,
+            parse_allowed_users,
+        )
+
+        idp = FakeIdp.create(tmp_path / "idp")
+        provider = SamlProvider(config.public_origin, idp.metadata())
+        allowed = parse_allowed_users(config.saml_allowed_users)
+        key = b"k" * 32
+        saml_codec = SamlSessionCodec(lambda: key, provider.entity_id, 12 * 3600, clock=clock)
+        requests = RequestCookieCodec(lambda: key, clock=clock)
+        saml_auth = SamlAuth(provider, saml_codec, requests, allowed)
     app = App(config, desktop, readiness, events,
               mesh=mesh if mode == "tailnet" else None,
-              password_auth=password_auth, clock=clock)
-    return Harness(app, ec2, events, mesh_runner, clock, config, ssm, password_source)
+              password_auth=password_auth, clock=clock, saml_auth=saml_auth)
+    return Harness(app, ec2, events, mesh_runner, clock, config, ssm, password_source, idp)
 
 
 @pytest.fixture

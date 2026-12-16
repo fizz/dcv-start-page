@@ -129,7 +129,7 @@ class ConnectInfo:
 class Viewer:
     """Who is looking at the page."""
 
-    mode: str  # tailnet or password
+    mode: str  # tailnet, password or saml
     identified: bool
     name: str = ""
     label: str = ""
@@ -190,11 +190,13 @@ def page_state(ec2_state: str, start_failed: bool, ready: bool, has_host: bool =
 POLLING_STATES = {"pending", "stopping", "preparing"}
 
 
-def _document(title: str, body_attributes: str, content: str, nonce: str) -> str:
+def _document(title: str, body_attributes: str, content: str, nonce: str,
+              head_extra: str = "") -> str:
     return (
         "<!DOCTYPE html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
         "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
         "<meta name=\"color-scheme\" content=\"light dark\">"
+        f"{head_extra}"
         f"<title>{escape(title)}</title>"
         f"<style nonce=\"{escape(nonce)}\">{STYLE}</style></head>"
         f"<body{body_attributes}><main><div class=\"card\">{content}</div></main>"
@@ -203,7 +205,7 @@ def _document(title: str, body_attributes: str, content: str, nonce: str) -> str
 
 
 def _viewer_line(viewer: Viewer) -> str:
-    if viewer.mode == "password":
+    if viewer.mode in ("password", "saml"):
         who = f" as {escape(viewer.name)}" if viewer.name else ""
         return (
             f"<div class=\"who\">Signed in{who} ({escape(viewer.label)}). "
@@ -357,3 +359,16 @@ def render_login_page(title: str, nonce: str, error: str = "") -> str:
         "</form>"
     )
     return _document(title, " data-poll=\"0\"", content, nonce)
+
+
+def render_signed_in_page(title: str, nonce: str) -> str:
+    """Shown after a SAML sign-in. Its refresh to / is a same-site navigation, so the
+    SameSite=Strict session cookie is sent with it."""
+    content = (
+        f"<h1>{escape(title)}</h1>"
+        "<p><span class=\"badge good\">Signed in</span></p>"
+        "<p class=\"note\">Opening the desktop status.</p>"
+        "<p><a href=\"/\">Continue to the desktop status</a></p>"
+    )
+    return _document(title, " data-poll=\"0\"", content, nonce,
+                     head_extra="<meta http-equiv=\"refresh\" content=\"0;url=/\">")

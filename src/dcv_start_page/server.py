@@ -7,7 +7,7 @@ import socket
 import ssl
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-from dcv_start_page.app import MAX_BODY_BYTES, App, Request, Response
+from dcv_start_page.app import App, Request, Response
 
 REQUEST_TIMEOUT = 30.0
 
@@ -67,7 +67,7 @@ class Handler(BaseHTTPRequestHandler):
             length = int(length_text)
         except ValueError:
             length = -1
-        if length < 0 or length > MAX_BODY_BYTES:
+        if length < 0 or length > app.body_limit(self.path):
             self.close_connection = True
             self._respond(Response(400, b"Bad request.\n", "text/plain; charset=utf-8",
                                    [("Cache-Control", "no-store")]))
