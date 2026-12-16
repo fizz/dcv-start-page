@@ -4,15 +4,19 @@ The page is the service provider. It sends an AuthnRequest with the HTTP-Redirec
 and receives the Response with the HTTP-POST binding. pysaml2 checks the XML signature
 (with the xmlsec1 program), the audience, the destination and recipient, the time limits
 and InResponseTo. This module adds the request store, the replay cache, the identity
-extraction and the signed session cookie.
+extraction and the signed cookies. This module adds its own structural checks too: exactly
+one assertion, as a direct child of the Response; SHA-256 or stronger signatures only; and
+InResponseTo and Recipient in every subject confirmation.
 """
 
 from __future__ import annotations
 
 import base64
+import binascii
 import calendar
 import hashlib
 import hmac
+import logging
 import secrets
 import shutil
 import threading
@@ -21,6 +25,8 @@ import urllib.request
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
+
+from defusedxml import ElementTree
 
 from dcv_start_page.auth import (
     COOKIE_NAME,
@@ -34,12 +40,35 @@ ACS_PATH = "/saml/acs"
 METADATA_PATH = "/saml/metadata"
 REQUEST_COOKIE_NAME = "__Host-dcvsp-saml"
 REQUEST_LIFETIME_SECONDS = 600
-MAX_PENDING_REQUESTS = 1000
+REQUEST_COOKIE_VERSION = "r1"
 CLOCK_SKEW_SECONDS = 60
 MAX_METADATA_BYTES = 1024 * 1024
 METADATA_FETCH_TIMEOUT = 10
 MAX_USER_LENGTH = 256
 SESSION_COOKIE_VERSION = "s1"
+MAX_RESPONSE_BYTES = 192 * 1024
+
+SAML_NS = "urn:oasis:names:tc:SAML:2.0:assertion"
+SAMLP_NS = "urn:oasis:names:tc:SAML:2.0:protocol"
+DSIG_NS = "http://www.w3.org/2000/09/xmldsig#"
+# Allowlists: SHA-1 (and anything weaker or unusual) is refused.
+SIGNATURE_ALGORITHMS = frozenset(
+    {
+        "http://www.w3.org/2001/04/xmldsig-more#rsa-sha256",
+        "http://www.w3.org/2001/04/xmldsig-more#rsa-sha384",
+        "http://www.w3.org/2001/04/xmldsig-more#rsa-sha512",
+        "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha256",
+        "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha384",
+        "http://www.w3.org/2001/04/xmldsig-more#ecdsa-sha512",
+    }
+)
+DIGEST_ALGORITHMS = frozenset(
+    {
+        "http://www.w3.org/2001/04/xmlenc#sha256",
+        "http://www.w3.org/2001/04/xmldsig-more#sha384",
+        "http://www.w3.org/2001/04/xmlenc#sha512",
+    }
+)
 
 # Attribute names looked up, case-insensitively, for the e-mail address and the name.
 EMAIL_ATTRIBUTES = (
@@ -62,6 +91,15 @@ class SamlError(Exception):
         super().__init__(f"{reason}: {detail}" if detail else reason)
         self.reason = reason
         self.detail = detail
+
+
+def quiet_library_logging() -> None:
+    """pysaml2 logs whole decoded responses (NameID, attributes) at error level. The event
+    log is the record; nothing from the library reaches stderr."""
+    library = logging.getLogger("saml2")
+    library.handlers[:] = [logging.NullHandler()]
+    library.propagate = False
+    library.setLevel(logging.CRITICAL + 1)
 
 
 def parse_allowed_users(text: str | None) -> frozenset[str]:
@@ -101,44 +139,10 @@ def read_idp_metadata(
         raise SamlError("metadata_unreadable", "metadata is not UTF-8") from error
 
 
-class PendingRequests:
-    """AuthnRequest ids this page issued and has not yet seen answered. Each id works once."""
-
-    def __init__(
-        self,
-        lifetime_seconds: float = REQUEST_LIFETIME_SECONDS,
-        limit: int = MAX_PENDING_REQUESTS,
-        clock: Callable[[], float] = time.monotonic,
-    ) -> None:
-        self.lifetime_seconds = lifetime_seconds
-        self.limit = limit
-        self.clock = clock
-        self._lock = threading.Lock()
-        self._issued: OrderedDict[str, float] = OrderedDict()
-
-    def _prune(self, now: float) -> None:
-        while self._issued:
-            oldest_id, issued = next(iter(self._issued.items()))
-            if issued > now - self.lifetime_seconds and len(self._issued) <= self.limit:
-                break
-            del self._issued[oldest_id]
-
-    def add(self, request_id: str) -> None:
-        now = self.clock()
-        with self._lock:
-            self._issued[request_id] = now
-            self._prune(now)
-
-    def take(self, request_id: str) -> bool:
-        """True once for an id that was issued and has not expired; it is then gone."""
-        now = self.clock()
-        with self._lock:
-            self._prune(now)
-            return self._issued.pop(request_id, None) is not None
-
-
 class ReplayCache:
-    """Assertion ids already accepted, kept until the assertion would expire anyway."""
+    """Ids already accepted (assertion ids, and request ids that were answered), kept until
+    they would have expired anyway. Only a response that passed every check adds to it, so
+    an unauthenticated caller cannot fill it."""
 
     def __init__(self, clock: Callable[[], float] = time.time, limit: int = 10000) -> None:
         self.clock = clock
@@ -209,6 +213,7 @@ class SamlProvider:
         from saml2.client import Saml2Client
         from saml2.config import SPConfig
 
+        quiet_library_logging()
         binary = shutil.which(xmlsec_binary)
         if binary is None:
             raise SamlError(
@@ -263,18 +268,17 @@ class SamlProvider:
             )
         self._redirect_binding = BINDING_HTTP_REDIRECT
         self._post_binding = BINDING_HTTP_POST
-        self.pending = PendingRequests()
         self.replay = ReplayCache(clock)
 
     def begin(self) -> LoginRedirect:
-        """A new AuthnRequest, remembered as pending, and the URL that carries it."""
+        """A new AuthnRequest and the URL that carries it. The caller binds the id to the
+        browser with a signed cookie; the server keeps no state per request."""
         request_id, info = self.client.prepare_for_authenticate(
             entityid=self.idp_entity_id, binding=self._redirect_binding
         )
         location = dict(info["headers"]).get("Location", "")
         if not location.lower().startswith("https://"):
             raise SamlError("metadata_invalid", "the sign-in endpoint is not https")
-        self.pending.add(request_id)
         return LoginRedirect(request_id, location)
 
     def sp_metadata(self) -> str:
@@ -284,22 +288,25 @@ class SamlProvider:
             None, config=self.client.config, valid=None, sign=False
         ).decode("utf-8")
 
-    def consume(self, saml_response: str, request_id: str | None) -> SamlIdentity:
-        """Validate a base64 Response for the request this browser started. Raises SamlError."""
+    def consume(
+        self, saml_response: str, request_id: str | None, request_issued: float | None = None
+    ) -> SamlIdentity:
+        """Validate a base64 Response for the request this browser started. Raises SamlError.
+
+        `request_id` comes from the browser's verified request cookie.
+        """
         if not saml_response:
             raise SamlError("no_response")
         if not request_id:
             raise SamlError("no_request", "the browser has no pending sign-in")
-        if not self.pending.take(request_id):
-            raise SamlError("unknown_request", "the sign-in request is unknown or expired")
+        check_structure(saml_response)
         try:
             response = self.client.parse_authn_request_response(
                 saml_response, self._post_binding, outstanding={request_id: "/"}
             )
         except Exception as error:  # noqa: BLE001 - every library error refuses the sign-in
-            raise SamlError(
-                "invalid_response", f"{type(error).__name__}: {str(error)[:200]}"
-            ) from error
+            # The type only: library messages can quote the response.
+            raise SamlError("invalid_response", type(error).__name__) from error
         if response is None:
             raise SamlError("invalid_response", "the response could not be read")
         if response.in_response_to != request_id:
@@ -307,12 +314,15 @@ class SamlProvider:
         assertion = response.assertion
         if assertion is None or not getattr(assertion, "id", None):
             raise SamlError("invalid_response", "no assertion")
-        self._check_recipient(assertion)
+        self._check_confirmations(assertion, request_id)
         conditions = assertion.conditions
         expires = _timestamp(conditions.not_on_or_after if conditions else None)
-        if not self.replay.first_use(
-            assertion.id, expires if expires is not None else self.clock() + 3600
-        ):
+        if expires is None:
+            expires = self.clock() + 3600
+        request_expires = (request_issued or self.clock()) + REQUEST_LIFETIME_SECONDS
+        if not self.replay.first_use("request:" + request_id, request_expires):
+            raise SamlError("replay", "this sign-in request was already answered")
+        if not self.replay.first_use("assertion:" + assertion.id, expires):
             raise SamlError("replay", "this assertion was already used")
         name_id = response.name_id
         user = (getattr(name_id, "text", "") or "").strip()
@@ -329,8 +339,8 @@ class SamlProvider:
             session_not_on_or_after=session_end,
         )
 
-    def _check_recipient(self, assertion) -> None:  # noqa: ANN001
-        """Every bearer confirmation must name this ACS URL and this request."""
+    def _check_confirmations(self, assertion, request_id: str) -> None:  # noqa: ANN001
+        """Every subject confirmation must name this ACS URL and this request."""
         subject = assertion.subject
         confirmations = subject.subject_confirmation if subject else []
         if not confirmations:
@@ -339,6 +349,40 @@ class SamlProvider:
             data = confirmation.subject_confirmation_data
             if data is None or data.recipient != self.acs_url:
                 raise SamlError("wrong_recipient", "the recipient is not this page")
+            if data.in_response_to != request_id:
+                raise SamlError("wrong_request", "the assertion answers another request")
+
+
+def check_structure(saml_response: str) -> None:
+    """Refuse shapes that signature-wrapping attacks need, and weak algorithms.
+
+    Exactly one Assertion in the whole document, as a direct child of the Response; no
+    EncryptedAssertion; every signature uses SHA-256 or stronger.
+    """
+    try:
+        raw = base64.b64decode(saml_response, validate=False)
+    except (binascii.Error, ValueError) as error:
+        raise SamlError("invalid_response", "not base64") from error
+    if len(raw) > MAX_RESPONSE_BYTES:
+        raise SamlError("invalid_response", "the response is too large")
+    try:
+        root = ElementTree.fromstring(raw, forbid_dtd=True)
+    except Exception as error:  # noqa: BLE001 - malformed or hostile XML
+        raise SamlError("invalid_response", type(error).__name__) from error
+    if root.tag != f"{{{SAMLP_NS}}}Response":
+        raise SamlError("invalid_response", "not a SAML Response")
+    assertions = list(root.iter(f"{{{SAML_NS}}}Assertion"))
+    direct = [child for child in root if child.tag == f"{{{SAML_NS}}}Assertion"]
+    if len(assertions) != 1 or len(direct) != 1:
+        raise SamlError("invalid_response", "the response must hold exactly one assertion")
+    if any(True for _ in root.iter(f"{{{SAML_NS}}}EncryptedAssertion")):
+        raise SamlError("invalid_response", "encrypted assertions are not supported")
+    for method in root.iter(f"{{{DSIG_NS}}}SignatureMethod"):
+        if method.get("Algorithm") not in SIGNATURE_ALGORITHMS:
+            raise SamlError("weak_algorithm", "signature algorithm is not SHA-256 or stronger")
+    for method in root.iter(f"{{{DSIG_NS}}}DigestMethod"):
+        if method.get("Algorithm") not in DIGEST_ALGORITHMS:
+            raise SamlError("weak_algorithm", "digest algorithm is not SHA-256 or stronger")
 
 
 # ----- session cookie ------------------------------------------------------------------
@@ -447,12 +491,65 @@ class SamlSessionCodec:
         return f"{COOKIE_NAME}={value}; Max-Age={age}; Path=/; Secure; HttpOnly; SameSite=Strict"
 
 
-def request_cookie_header(request_id: str) -> str:
-    """Binds a pending request to this browser. SameSite=None: the IdP's POST is cross-site."""
-    return (
-        f"{REQUEST_COOKIE_NAME}={request_id}; Max-Age={REQUEST_LIFETIME_SECONDS}; Path=/; "
-        "Secure; HttpOnly; SameSite=None"
-    )
+class RequestCookieCodec:
+    """The pending sign-in lives in the browser, not on the server: the request id and its
+    issue time, HMAC-SHA256 signed with the session signing key. A flood of /login calls
+    therefore cannot push out anyone else's pending sign-in."""
+
+    def __init__(
+        self,
+        signing_key: Callable[[], bytes],
+        lifetime_seconds: float = REQUEST_LIFETIME_SECONDS,
+        clock: Callable[[], float] = time.time,
+    ) -> None:
+        self.signing_key = signing_key
+        self.lifetime_seconds = lifetime_seconds
+        self.clock = clock
+
+    def _signature(self, payload: str) -> bytes:
+        key = self.signing_key()
+        if len(key) < MIN_SIGNING_KEY_BYTES:
+            raise SecretError("signing key is shorter than 32 bytes")
+        # Domain separation from the session cookie, which uses the same key.
+        return hmac.new(key, b"saml-request|" + payload.encode("ascii"), hashlib.sha256).digest()
+
+    def issue(self, request_id: str) -> str:
+        payload = ".".join(
+            [REQUEST_COOKIE_VERSION, str(int(self.clock())), _b64encode(request_id.encode())]
+        )
+        return payload + "." + _b64encode(self._signature(payload))
+
+    def verify(self, value: str | None) -> tuple[str, int] | None:
+        """(request id, issue time) for a genuine, unexpired cookie; else None."""
+        if not value or len(value) > 512:
+            return None
+        try:
+            payload, signature_text = value.rsplit(".", 1)
+            signature = _b64decode(signature_text)
+            expected = self._signature(payload)
+        except (ValueError, UnicodeError, SecretError):
+            return None
+        if not hmac.compare_digest(signature, expected):
+            return None
+        parts = payload.split(".")
+        if len(parts) != 3 or parts[0] != REQUEST_COOKIE_VERSION:
+            return None
+        try:
+            issued = int(parts[1])
+            request_id = _b64decode(parts[2]).decode("ascii")
+        except (ValueError, UnicodeError):
+            return None
+        now = self.clock()
+        if now >= issued + self.lifetime_seconds or issued > now + 60 or not request_id:
+            return None
+        return request_id, issued
+
+    def set_cookie_header(self, value: str) -> str:
+        """SameSite=None: the identity provider's POST to the ACS is cross-site."""
+        return (
+            f"{REQUEST_COOKIE_NAME}={value}; Max-Age={int(self.lifetime_seconds)}; Path=/; "
+            "Secure; HttpOnly; SameSite=None"
+        )
 
 
 def clear_request_cookie_header() -> str:

@@ -16,6 +16,11 @@ All notable changes to this project are listed here. The format follows
   recipient, the time limits with 60 seconds of skew, `InResponseTo` against a request
   this browser started, and assertion replay. A good response sets the signed
   `__Host-dcvsp` session cookie with the user's NameID and display name.
+- The pending sign-in is kept in the browser, in an HMAC-signed `__Host-dcvsp-saml` cookie
+  (request id and issue time, 10 minutes), not on the server.
+- SAML responses must hold exactly one assertion, as a direct child of the Response, and
+  every signature must use SHA-256 or stronger; SHA-1 is refused.
+- The `saml2` library logger is silenced; refused sign-ins log only an error type name.
 - `GET /saml/metadata`: the page's SP metadata, for upload to the identity provider.
 - Options `--saml-idp-metadata-url`, `--saml-idp-metadata-file`, `--saml-allowed-users` and
   `--saml-xmlsec-binary`. `--public-origin`, `--session-hours`, `--signing-key-param`,
@@ -23,7 +28,9 @@ All notable changes to this project are listed here. The format follows
 - A start in SAML mode is recorded as `saml user <NameID>`.
 - Ansible role: `saml` mode, with `dcv_start_page_saml_idp_metadata_url`,
   `dcv_start_page_saml_idp_metadata_src`, `dcv_start_page_saml_allowed_users` and
-  `dcv_start_page_saml_xmlsec_binary`. In SAML mode the verify step checks
+  `dcv_start_page_saml_xmlsec_binary`. In SAML mode it installs the `xmlsec1` OS packages
+  (`xmlsec1`; on EL also `xmlsec1-openssl`) unless
+  `dcv_start_page_saml_install_xmlsec1` is false. In SAML mode the verify step checks
   `/saml/metadata`.
 
 ### Changed

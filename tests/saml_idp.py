@@ -105,12 +105,15 @@ class FakeIdp:
         issued: datetime.datetime | None = None,
         lifetime_minutes: int = 5,
         sign: bool = True,
+        sign_response: bool = False,
+        sha1: bool = False,
         destination: str | None = None,
         recipient: str | None = None,
         assertion_id: str | None = None,
         session_not_on_or_after: datetime.datetime | None = None,
     ) -> str:
-        """A base64 Response with one assertion, signed (unless sign=False) with the key."""
+        """A base64 Response with one assertion. `sign` signs the assertion, `sign_response`
+        the Response. RSA-SHA256 and SHA-256, or RSA-SHA1 and SHA-1 with sha1=True."""
         issued = issued or _now()
         not_before = issued - datetime.timedelta(minutes=1)
         not_after = issued + datetime.timedelta(minutes=lifetime_minutes)
@@ -133,7 +136,8 @@ class FakeIdp:
             if session_not_on_or_after
             else ""
         )
-        signature = self._signature_template(assertion_id) if sign else ""
+        signature = self._signature_template(assertion_id, sha1) if sign else ""
+        response_signature = self._signature_template(response_id, sha1) if sign_response else ""
         assertion = (
             f'<saml:Assertion xmlns:saml="{SAML_NS}" ID="{assertion_id}" Version="2.0" '
             f'IssueInstant="{_iso(issued)}">'
@@ -156,21 +160,30 @@ class FakeIdp:
             f'<samlp:Response xmlns:samlp="{SAMLP_NS}" xmlns:saml="{SAML_NS}" '
             f'ID="{response_id}" Version="2.0" IssueInstant="{_iso(issued)}" '
             f'Destination="{destination or acs_url}" InResponseTo="{in_response_to}">'
-            f"<saml:Issuer>{IDP_ENTITY_ID}</saml:Issuer>"
+            f"<saml:Issuer>{IDP_ENTITY_ID}</saml:Issuer>{response_signature}"
             "<samlp:Status><samlp:StatusCode "
             'Value="urn:oasis:names:tc:SAML:2.0:status:Success"/></samlp:Status>'
             f"{assertion}</samlp:Response>"
         )
         if sign:
-            document = self._sign(document, assertion_id)
+            document = self._sign(document, "Assertion", SAML_NS, assertion_id)
+        if sign_response:
+            document = self._sign(document, "Response", SAMLP_NS, response_id)
         return base64.b64encode(document.encode("utf-8")).decode("ascii")
 
-    def _signature_template(self, assertion_id: str) -> str:
+    def _signature_template(self, node_id: str, sha1: bool = False) -> str:
         from saml2.sigver import pre_signature_part
+        from saml2.xmldsig import DIGEST_SHA1, DIGEST_SHA256, SIG_RSA_SHA1, SIG_RSA_SHA256
 
-        return str(pre_signature_part(assertion_id, self.cert_b64)).split("?>", 1)[-1]
+        part = pre_signature_part(
+            node_id,
+            self.cert_b64,
+            digest_alg=DIGEST_SHA1 if sha1 else DIGEST_SHA256,
+            sign_alg=SIG_RSA_SHA1 if sha1 else SIG_RSA_SHA256,
+        )
+        return str(part).split("?>", 1)[-1]
 
-    def _sign(self, document: str, assertion_id: str) -> str:
+    def _sign(self, document: str, element: str, namespace: str, node_id: str) -> str:
         from saml2.sigver import CryptoBackendXmlSec1, SecurityContext
 
         crypto = CryptoBackendXmlSec1(xmlsec_binary())
@@ -178,7 +191,7 @@ class FakeIdp:
             crypto, key_file=str(self.key_path), cert_file=str(self.cert_path)
         )
         return context.sign_statement(
-            document, f"{SAML_NS}:Assertion", key_file=str(self.key_path), node_id=assertion_id
+            document, f"{namespace}:{element}", key_file=str(self.key_path), node_id=node_id
         )
 
 

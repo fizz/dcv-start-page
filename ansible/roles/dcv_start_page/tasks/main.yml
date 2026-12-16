@@ -102,6 +102,29 @@
     modification_time: preserve
     access_time: preserve
 
+- name: Install the xmlsec1 OS packages (saml mode)
+  ansible.builtin.package:
+    name: "{{ dcv_start_page_saml_xmlsec1_packages[ansible_facts['os_family']] }}"
+    state: present
+  when:
+    - dcv_start_page_mode == 'saml'
+    - dcv_start_page_saml_install_xmlsec1 | bool
+
+- name: Check that the xmlsec1 program exists (saml mode)
+  ansible.builtin.stat:
+    path: "{{ dcv_start_page_saml_xmlsec_binary }}"
+  register: dcv_start_page_xmlsec1
+  when: dcv_start_page_mode == 'saml'
+
+- name: Fail when xmlsec1 is missing (saml mode)
+  ansible.builtin.fail:
+    msg: >-
+      {{ dcv_start_page_saml_xmlsec_binary }} is missing. Install the xmlsec1 package (and
+      xmlsec1-openssl on EL), or set dcv_start_page_saml_install_xmlsec1: true.
+  when:
+    - dcv_start_page_mode == 'saml'
+    - not dcv_start_page_xmlsec1.stat.exists
+
 - name: Install the service from the wheelhouse
   ansible.builtin.import_tasks: install.yml
 

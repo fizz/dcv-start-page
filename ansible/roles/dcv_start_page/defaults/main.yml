@@ -54,6 +54,13 @@ dcv_start_page_saml_idp_metadata_src: ""
 dcv_start_page_saml_allowed_users: ""
 # The xmlsec1 program (OS package xmlsec1; on EL also xmlsec1-openssl).
 dcv_start_page_saml_xmlsec_binary: /usr/bin/xmlsec1
+# In saml mode the role installs the xmlsec1 OS packages with the host's package manager
+# (from whatever repositories or mirror the host already uses). false: they are already
+# there.
+dcv_start_page_saml_install_xmlsec1: true
+dcv_start_page_saml_xmlsec1_packages:
+  Debian: [xmlsec1]
+  RedHat: [xmlsec1, xmlsec1-openssl]
 
 # DNS publishing (off while dcv_start_page_dns_zone_id is empty).
 dcv_start_page_dns_zone_id: ""

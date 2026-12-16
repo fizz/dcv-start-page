@@ -59,13 +59,17 @@ def build_saml_auth(config: Config, signing_key):
     """Read the IdP metadata and build the SAML provider. Raises RuntimeError."""
     from dcv_start_page.app import SamlAuth
     from dcv_start_page.saml import (
+        RequestCookieCodec,
         SamlError,
         SamlProvider,
         SamlSessionCodec,
         parse_allowed_users,
+        quiet_library_logging,
         read_idp_metadata,
     )
 
+    # pysaml2 logs decoded responses (NameID, attributes) on errors; keep them off stderr.
+    quiet_library_logging()
     try:
         metadata = read_idp_metadata(url=config.saml_idp_metadata_url,
                                      path=config.saml_idp_metadata_file)
@@ -75,7 +79,7 @@ def build_saml_auth(config: Config, signing_key):
     allowed = parse_allowed_users(config.saml_allowed_users)
     binding = provider.entity_id + "\n" + ",".join(sorted(allowed))
     codec = SamlSessionCodec(signing_key, binding, config.session_hours * 3600)
-    return SamlAuth(provider, codec, allowed)
+    return SamlAuth(provider, codec, RequestCookieCodec(signing_key), allowed)
 
 
 def build_app(config: Config, events: EventLog):

@@ -40,12 +40,12 @@ from dcv_start_page.saml import (
     ACS_PATH,
     METADATA_PATH,
     REQUEST_COOKIE_NAME,
+    RequestCookieCodec,
     SamlError,
     SamlProvider,
     SamlSession,
     SamlSessionCodec,
     clear_request_cookie_header,
-    request_cookie_header,
 )
 from dcv_start_page.tailnet import MeshClient
 
@@ -115,6 +115,7 @@ class PasswordAuth:
 class SamlAuth:
     provider: SamlProvider
     codec: SamlSessionCodec
+    requests: RequestCookieCodec
     allowed_users: frozenset[str] = frozenset()
 
 
@@ -544,8 +545,8 @@ class App:
         auth = self.saml_auth
         assert auth is not None
         start = auth.provider.begin()
-        return self._redirect(start.location,
-                              [("Set-Cookie", request_cookie_header(start.request_id))])
+        cookie = auth.requests.set_cookie_header(auth.requests.issue(start.request_id))
+        return self._redirect(start.location, [("Set-Cookie", cookie)])
 
     def saml_metadata(self, request: Request) -> Response:
         auth = self.saml_auth
@@ -569,9 +570,16 @@ class App:
             return self._text(400, "Request too large.\n")
         form = parse_qs(request.body.decode("utf-8", "replace"), max_num_fields=10)
         saml_response = (form.get("SAMLResponse") or [""])[0]
-        request_id = read_cookie(request.headers.get("Cookie"), REQUEST_COOKIE_NAME)
+        request_cookie = read_cookie(request.headers.get("Cookie"), REQUEST_COOKIE_NAME)
         try:
-            identity = auth.provider.consume(saml_response, request_id)
+            if not saml_response:
+                raise SamlError("no_response")
+            if not request_cookie:
+                raise SamlError("no_request", "the browser has no pending sign-in")
+            pending = auth.requests.verify(request_cookie)
+            if pending is None:
+                raise SamlError("unknown_request", "the sign-in request is not genuine or expired")
+            identity = auth.provider.consume(saml_response, pending[0], pending[1])
         except SamlError as error:
             self.events.write("signin_failed", source=source, reason=error.reason,
                               error=error.detail[:ERROR_TEXT_LIMIT] or None)

@@ -104,14 +104,20 @@ def build_harness(tmp_path: Path, state: str = "stopped", ready_checks=("ok", "o
     if mode == "saml":
         from saml_idp import FakeIdp
 
-        from dcv_start_page.saml import SamlProvider, SamlSessionCodec, parse_allowed_users
+        from dcv_start_page.saml import (
+            RequestCookieCodec,
+            SamlProvider,
+            SamlSessionCodec,
+            parse_allowed_users,
+        )
 
         idp = FakeIdp.create(tmp_path / "idp")
         provider = SamlProvider(config.public_origin, idp.metadata())
         allowed = parse_allowed_users(config.saml_allowed_users)
         key = b"k" * 32
         saml_codec = SamlSessionCodec(lambda: key, provider.entity_id, 12 * 3600, clock=clock)
-        saml_auth = SamlAuth(provider, saml_codec, allowed)
+        requests = RequestCookieCodec(lambda: key, clock=clock)
+        saml_auth = SamlAuth(provider, saml_codec, requests, allowed)
     app = App(config, desktop, readiness, events,
               mesh=mesh if mode == "tailnet" else None,
               password_auth=password_auth, clock=clock, saml_auth=saml_auth)

@@ -1,5 +1,7 @@
+import base64
 import datetime
 import json
+import re
 from urllib.parse import urlencode, urlsplit
 
 import pytest
@@ -9,8 +11,8 @@ from saml_idp import IDP_SSO_URL, FakeIdp, request_id_from, xmlsec_binary
 from dcv_start_page.auth import COOKIE_NAME
 from dcv_start_page.saml import (
     REQUEST_COOKIE_NAME,
-    PendingRequests,
     ReplayCache,
+    RequestCookieCodec,
     SamlError,
     SamlProvider,
     SamlSessionCodec,
@@ -47,19 +49,28 @@ def harness(tmp_path):
     return build_harness(tmp_path, mode="saml")
 
 
+# Request id -> the signed request cookie that GET /login gave the browser for it.
+REQUEST_COOKIES: dict[str, str] = {}
+
+
 def begin(harness):
-    """GET /login. Returns the request id and the request cookie the browser now holds."""
+    """GET /login. Returns the request id; its request cookie is kept in REQUEST_COOKIES."""
     response = harness.request("GET", "/login", peer=PEER)
     assert response.status == 303
     request_id = request_id_from(header(response, "Location")[0])
-    assert cookie_value(response, REQUEST_COOKIE_NAME) == request_id
+    cookie = cookie_value(response, REQUEST_COOKIE_NAME)
+    assert cookie and request_id not in cookie  # signed and encoded, not the bare id
+    REQUEST_COOKIES[request_id] = cookie
     return request_id
 
 
-def post_acs(harness, saml_response, request_cookie):
+def post_acs(harness, saml_response, request_id):
+    """POST to the ACS with the request cookie of `request_id` (or `request_id` itself as
+    the cookie value when GET /login never issued it)."""
     headers = {"Origin": "https://portal.sso.us-east-1.amazonaws.com"}
-    if request_cookie:
-        headers["Cookie"] = f"{REQUEST_COOKIE_NAME}={request_cookie}"
+    if request_id:
+        cookie = REQUEST_COOKIES.get(request_id, request_id)
+        headers["Cookie"] = f"{REQUEST_COOKIE_NAME}={cookie}"
     body = urlencode({"SAMLResponse": saml_response}).encode()
     return harness.request("POST", "/saml/acs", headers, body, peer=PEER)
 
@@ -261,7 +272,7 @@ def test_replay_is_refused(harness):
     request_id = begin(harness)
     response = harness.idp.response(in_response_to=request_id, acs_url=ACS_URL, audience=ENTITY_ID)
     assert post_acs(harness, response, request_id).status == 200
-    refused(harness, post_acs(harness, response, request_id), "unknown_request")
+    refused(harness, post_acs(harness, response, request_id), "replay")
 
 
 def test_replay_of_an_assertion_under_a_new_request_is_refused(harness):
@@ -324,7 +335,7 @@ def test_session_not_on_or_after_shortens_the_session(harness):
         value for value in header(response, "Set-Cookie") if value.startswith(f"{COOKIE_NAME}=")
     ][0]
     max_age = int(session_cookie.split("Max-Age=", 1)[1].split(";", 1)[0])
-    assert 3500 <= max_age <= 3600
+    assert 3500 <= max_age <= 3601  # whole seconds; the end is computed after the clock
     session = cookie_value(response, COOKIE_NAME)
     harness.clock.advance(3601)
     assert harness.request("GET", "/", with_session(session)).status == 303
@@ -424,18 +435,33 @@ def test_session_codec_rejects_tampering_and_other_bindings():
         assert codec.verify(junk) is None
 
 
-def test_pending_requests_expire_and_work_once():
-    now = [0.0]
-    pending = PendingRequests(lifetime_seconds=600, limit=2, clock=lambda: now[0])
-    pending.add("a")
-    assert pending.take("a") and not pending.take("a")
-    pending.add("b")
-    now[0] = 601
-    assert not pending.take("b")
-    for request_id in ("c", "d", "e"):
-        pending.add(request_id)
-    assert not pending.take("c")  # pushed out by the limit
-    assert pending.take("e")
+def test_request_cookie_codec():
+    now = [1000.0]
+    codec = RequestCookieCodec(lambda: b"k" * 32, clock=lambda: now[0])
+    value = codec.issue("id-abc")
+    assert codec.verify(value) == ("id-abc", 1000)
+    other_key = RequestCookieCodec(lambda: b"j" * 32, clock=lambda: now[0])
+    assert other_key.verify(value) is None
+    payload, signature = value.rsplit(".", 1)
+    forged = payload.rsplit(".", 1)[0] + ".aWQteHl6." + signature  # "id-xyz"
+    assert codec.verify(forged) is None
+    for junk in ("", "id-abc", "r1.1000.aWQtYWJj.AAAA", "a.b.c.d"):
+        assert codec.verify(junk) is None
+    now[0] = 1599
+    assert codec.verify(value) is not None
+    now[0] = 1600
+    assert codec.verify(value) is None
+    header_text = codec.set_cookie_header(value)
+    for flag in ("__Host-dcvsp-saml=", "Secure", "HttpOnly", "SameSite=None", "Max-Age=600"):
+        assert flag in header_text
+
+
+def test_session_cookie_is_not_a_request_cookie():
+    sessions = SamlSessionCodec(lambda: b"k" * 32, "b", 3600, clock=lambda: 1000.0)
+    requests = RequestCookieCodec(lambda: b"k" * 32, clock=lambda: 1000.0)
+    session_value, _ = sessions.issue("rod")
+    assert requests.verify(session_value) is None
+    assert sessions.verify(requests.issue("id-abc")) is None
 
 
 def test_replay_cache_forgets_after_expiry():
@@ -498,3 +524,124 @@ def test_provider_needs_a_redirect_endpoint_and_one_idp(tmp_path):
         SamlProvider(PUBLIC_ORIGIN, "<not-metadata/>")
     with pytest.raises(SamlError, match="xmlsec1"):
         SamlProvider(PUBLIC_ORIGIN, idp.metadata(), xmlsec_binary="no-such-xmlsec1-binary")
+
+
+# ----- review follow-ups: signing shapes, wrapping, algorithms, logging, flooding -------
+
+SIGNATURE = re.compile(r"<(\w+):Signature\b.*?</\1:Signature>", re.S)
+ASSERTION = re.compile(r"<saml:Assertion .*?</saml:Assertion>", re.S)
+
+
+def decoded(harness, request_id, **overrides):
+    arguments = dict(in_response_to=request_id, acs_url=ACS_URL, audience=ENTITY_ID)
+    arguments.update(overrides)
+    return base64.b64decode(harness.idp.response(**arguments)).decode()
+
+
+def encoded(text):
+    return base64.b64encode(text.encode()).decode()
+
+
+def test_signed_response_with_unsigned_assertion_is_accepted(harness):
+    response = sign_in(harness, sign=False, sign_response=True)
+    assert response.status == 200, response.body
+    assert events(harness)[-1]["user"] == "rod@example.com"
+
+
+def test_signed_response_and_signed_assertion_is_accepted(harness):
+    assert sign_in(harness, sign=True, sign_response=True).status == 200
+
+
+def test_sha1_signature_is_refused(harness):
+    refused(harness, sign_in(harness, sha1=True), "weak_algorithm")
+    refused(harness, sign_in(harness, sign=False, sign_response=True, sha1=True), "weak_algorithm")
+
+
+def evil_copy(signed_assertion, new_id=True):
+    evil = SIGNATURE.sub("", signed_assertion)
+    evil = evil.replace("attacker@evil.com", "rod@example.com")
+    return evil.replace('ID="', 'ID="_evil', 1) if new_id else evil
+
+
+def test_wrapping_signed_assertion_moved_into_extensions_is_refused(harness):
+    request_id = begin(harness)
+    document = decoded(harness, request_id, user="attacker@evil.com")
+    signed_assertion = ASSERTION.search(document).group(0)
+    wrapped = document.replace(signed_assertion, evil_copy(signed_assertion)).replace(
+        "<samlp:Status>", f"<samlp:Extensions>{signed_assertion}</samlp:Extensions><samlp:Status>"
+    )
+    refused(harness, post_acs(harness, encoded(wrapped), request_id), "invalid_response")
+
+
+def test_wrapping_same_id_with_signed_assertion_in_advice_is_refused(harness):
+    request_id = begin(harness)
+    document = decoded(harness, request_id, user="attacker@evil.com")
+    signed_assertion = ASSERTION.search(document).group(0)
+    evil = evil_copy(signed_assertion, new_id=False).replace(
+        "</saml:Assertion>", f"<saml:Advice>{signed_assertion}</saml:Advice></saml:Assertion>"
+    )
+    wrapped = document.replace(signed_assertion, evil)
+    refused(harness, post_acs(harness, encoded(wrapped), request_id), "invalid_response")
+
+
+def test_two_top_level_assertions_are_refused(harness):
+    request_id = begin(harness)
+    document = decoded(harness, request_id, user="attacker@evil.com")
+    signed_assertion = ASSERTION.search(document).group(0)
+    wrapped = document.replace(signed_assertion, signed_assertion + evil_copy(signed_assertion))
+    refused(harness, post_acs(harness, encoded(wrapped), request_id), "invalid_response")
+
+
+def test_in_response_to_swapped_on_the_unsigned_envelope_is_refused(harness):
+    first = begin(harness)
+    second = begin(harness)
+    document = decoded(harness, first)  # assertion signed, envelope not
+    swapped = document.replace(f'InResponseTo="{first}">', f'InResponseTo="{second}">', 1)
+    assert swapped != document
+    response = post_acs(harness, encoded(swapped), second)
+    assert response.status == 403
+    assert cookie_value(response, COOKIE_NAME) is None
+    assert events(harness)[-1]["reason"] in ("invalid_response", "wrong_request")
+
+
+def test_forged_or_expired_request_cookie_is_refused(harness):
+    request_id = begin(harness)
+    cookie = REQUEST_COOKIES[request_id]
+    saml_response = harness.idp.response(
+        in_response_to=request_id, acs_url=ACS_URL, audience=ENTITY_ID
+    )
+    payload, signature = cookie.rsplit(".", 1)
+    REQUEST_COOKIES["forged"] = payload + "." + signature[:-4] + "AAAA"
+    refused(harness, post_acs(harness, saml_response, "forged"), "unknown_request")
+    harness.clock.advance(601)
+    refused(harness, post_acs(harness, saml_response, request_id), "unknown_request")
+
+
+def test_login_flood_does_not_break_a_pending_sign_in(harness):
+    request_id = begin(harness)
+    for index in range(2000):
+        harness.request("GET", "/login", peer=f"198.51.100.{index % 250}")
+    response = post_acs(
+        harness,
+        harness.idp.response(in_response_to=request_id, acs_url=ACS_URL, audience=ENTITY_ID),
+        request_id,
+    )
+    assert response.status == 200
+
+
+def test_refused_sign_in_writes_no_identity_to_stderr_or_the_event_log(harness, capfd, caplog):
+    request_id = begin(harness)
+    document = decoded(harness, request_id, user="secret.user@example.com")
+    tampered = document.replace("Rod Peace", "Eve Peace")
+    saml_response = encoded(tampered)
+    refused(harness, post_acs(harness, saml_response, request_id), "invalid_response")
+    captured = capfd.readouterr()
+    for stream in (captured.out, captured.err):
+        assert "secret.user@example.com" not in stream
+        assert saml_response[:40] not in stream
+        assert "SAMLResponse" not in stream
+    # Without the fix pysaml2's error records reach the root logger (and so stderr).
+    assert [record for record in caplog.records if record.name.startswith("saml2")] == []
+    log_text = "\n".join(harness.event_lines())
+    assert "secret.user@example.com" not in log_text
+    assert re.fullmatch(r"[A-Za-z_]+", events(harness)[-1]["error"])  # a type name only

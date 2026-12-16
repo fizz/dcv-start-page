@@ -80,15 +80,23 @@ works with any identity provider that publishes SAML metadata.
 
 - `GET /login` makes an `AuthnRequest` and redirects the browser to the identity provider
   (SP-initiated sign-in, HTTP-Redirect binding). It also sets `__Host-dcvsp-saml`, a
-  10-minute cookie that holds the request id. That cookie is `SameSite=None`, because the
-  identity provider returns the user with a cross-site POST.
+  10-minute cookie that holds the request id and its issue time, signed with HMAC-SHA256
+  and the session signing key. The server keeps no list of pending requests, so any number
+  of `/login` calls from elsewhere cannot push out a pending sign-in. That cookie is
+  `SameSite=None`, because the identity provider returns the user with a cross-site POST.
 - `POST /saml/acs` receives the `SAMLResponse` (HTTP-POST binding). The page accepts it
   only when all of these hold: the response or the assertion is signed with the
   certificate in the identity provider's metadata; the audience is this page's entity id;
   the `Destination` and the `Recipient` are this page's ACS URL; `NotBefore` and
-  `NotOnOrAfter` hold, with 60 seconds of clock skew; `InResponseTo` names a request this
-  page made in the last 10 minutes, the one named by this browser's request cookie; and
-  the assertion id has not been used before. Each request id works once.
+  `NotOnOrAfter` hold, with 60 seconds of clock skew; `InResponseTo`, on the response and
+  in every subject confirmation, names the request in this browser's signed request cookie,
+  made in the last 10 minutes; and neither that request id nor the assertion id has been
+  used before. Each request id works once.
+- The page also refuses shapes that XML signature wrapping needs: the response must hold
+  exactly one assertion, as a direct child of the `Response` (none in `Extensions`,
+  `Advice` or anywhere else), and no encrypted assertion. Every signature must use RSA or
+  ECDSA with SHA-256, SHA-384 or SHA-512, and SHA-256 or stronger digests; SHA-1 is refused
+  (`reason: weak_algorithm`).
 - After a good response the page sets the same `__Host-dcvsp` cookie as password mode,
   signed with HMAC-SHA256 (`Secure; HttpOnly; SameSite=Strict; Path=/`). It holds the
   user's NameID and a display name: the `name` attribute when the assertion has one, else
@@ -114,8 +122,10 @@ works with any identity provider that publishes SAML metadata.
 - A start is recorded as `saml user <NameID>`, with the display name, the source address
   and the NameID as `node`. A sign-in is recorded as `signin_succeeded` with `user`, and a
   refused response as `signin_failed` with a `reason` code (for example
-  `invalid_response`, `unknown_request`, `replay`, `wrong_recipient`) and a short error.
-  The `SAMLResponse` and the cookie values are never written.
+  `invalid_response`, `unknown_request`, `replay`, `wrong_recipient`, `weak_algorithm`)
+  and a short error, which for a library error is only its type name. The `SAMLResponse`,
+  the user's details from a refused response and the cookie values are never written. The
+  `saml2` library logger is silenced at start, because it logs whole decoded responses.
 - The identity provider metadata is read once at start, from `--saml-idp-metadata-url`
   (https only) or `--saml-idp-metadata-file`. If it cannot be read, or it does not name
   exactly one identity provider with an HTTP-Redirect sign-in endpoint, the service refuses
@@ -435,7 +445,10 @@ It:
    and that the state endpoint returns JSON, then prints the state and readiness. A unit
    that is "active" is not proof that the service listens where it should.
 
-The role downloads and installs no OS packages. The host needs, beforehand:
+The role downloads no OS packages itself. In SAML mode only, it installs the `xmlsec1`
+packages with the host's package manager, from the repositories or mirror the host already
+uses (`dcv_start_page_saml_install_xmlsec1: false` turns that off; the role then only checks
+that `dcv_start_page_saml_xmlsec_binary` exists). The host needs, beforehand:
 
 | Distribution | Packages | `dcv_start_page_python` |
 |---|---|---|
@@ -445,7 +458,7 @@ The role downloads and installs no OS packages. The host needs, beforehand:
 | EL 9 | `python3.11` | `/usr/bin/python3.11` (the default `python3` is 3.9) |
 
 SAML mode also needs `xmlsec1` (Debian, Ubuntu) or `xmlsec1` and `xmlsec1-openssl` (EL 9)
-on the host. In SAML mode the role copies `dcv_start_page_saml_idp_metadata_src` from the
+on the host; the role installs them as above. In SAML mode the role copies `dcv_start_page_saml_idp_metadata_src` from the
 control node when it is set (otherwise give `dcv_start_page_saml_idp_metadata_url`), and
 the verify step asks for `/saml/metadata` instead of `/`, because `/` leads to the
 identity provider.
